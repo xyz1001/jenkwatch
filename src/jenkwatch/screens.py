@@ -482,7 +482,8 @@ class LogViewerScreen(Screen[None]):
         }
         icon, style = icons.get(stage.status, ("○ ", "dim"))
         dur = f" ({stage.duration_ms / 1000:.1f}s)" if stage.duration_ms > 0 else ""
-        parallel_tag = " [并行]" if stage.children else ""
+        is_fork = not stage.is_parallel_branch and any(c.is_parallel_branch for c in stage.children)
+        parallel_tag = " [并行]" if is_fork else ""
         return Text.assemble((icon, style), stage.name, (parallel_tag, "cyan"), (dur, "dim"))
 
     async def _fetch_full_chunk(self) -> None:

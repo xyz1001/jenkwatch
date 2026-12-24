@@ -441,6 +441,24 @@ def _reparent_nested_parallels(
             else:
                 kept.append(child)
 
+        # Pair remaining childless PARALLEL branches (e.g. Sentry) into nested_groups that lack them
+        if nested_groups:
+            final_kept: list[PipelineStage] = []
+            group_list = list(nested_groups.values())
+            for child in kept:
+                if child.is_parallel_branch and not child.children:
+                    placed = False
+                    for ng in group_list:
+                        if not any(c.name == child.name for c in ng.children):
+                            ng.children.append(child)
+                            _sync_group_status(ng)
+                            placed = True
+                            break
+                    if placed:
+                        continue
+                final_kept.append(child)
+            kept = final_kept
+
         group.children = kept
         for branch in group.children:
             _sync_group_status(branch)
