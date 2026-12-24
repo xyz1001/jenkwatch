@@ -87,6 +87,12 @@ class JenkWatchApp(App[None]):
     #builds-table {
         height: 1fr;
     }
+    #commit-bar {
+        height: 1;
+        background: $panel;
+        color: $text-muted;
+        padding: 0 1;
+    }
     #detail-bar {
         height: 1;
         background: $panel;
@@ -111,6 +117,7 @@ class JenkWatchApp(App[None]):
         yield Static("就绪", id="status-bar")
         yield Input(placeholder="过滤项目/分支/提交 (Enter 确认, Esc 清除)...", id="filter-input")
         yield DataTable(id="builds-table", cursor_type="row")
+        yield Static("提交: -", id="commit-bar")
         yield Static("说明: -", id="detail-bar")
         yield Footer()
 
@@ -256,9 +263,25 @@ class JenkWatchApp(App[None]):
         self._update_detail_bar()
 
     def _update_detail_bar(self) -> None:
+        commit_bar = self.query_one("#commit-bar", Static)
         detail_bar = self.query_one("#detail-bar", Static)
         rec = self._selected_record()
-        if not rec or (not rec.description and not rec.description_links):
+        if not rec:
+            commit_bar.update("提交: -")
+            detail_bar.update("说明: -")
+            return
+
+        commit_text = f"{rec.commit_id} {rec.commit_message}".strip()
+        if rec.author and commit_text:
+            commit_bar.update(Text(f"提交: {commit_text} ({rec.author})"))
+        elif commit_text:
+            commit_bar.update(Text(f"提交: {commit_text}"))
+        elif rec.author:
+            commit_bar.update(Text(f"提交: ({rec.author})"))
+        else:
+            commit_bar.update("提交: -")
+
+        if not rec.description and not rec.description_links:
             detail_bar.update("说明: -")
             return
         if rec.description_links:
