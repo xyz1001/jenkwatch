@@ -392,30 +392,52 @@ def _reparent_nested_parallels(
         kept: list[PipelineStage] = []
         nested_groups: dict[str, PipelineStage] = {}
 
+        # Candidate sibling branches that have their own stages (e.g. Debian12, Windows)
+        sibling_branches = [c for c in group.children if c.is_parallel_branch]
+
+        def _match_branch_by_prefix(branch_node: PipelineStage) -> PipelineStage | None:
+            names_to_check = [branch_node.name] + [c.name for c in branch_node.children]
+            for sib in sibling_branches:
+                if sib is branch_node or not sib.name:
+                    continue
+                prefix_space = f"{sib.name} "
+                prefix_dash = f"{sib.name}-"
+                if any(n.startswith(prefix_space) or n.startswith(prefix_dash) for n in names_to_check):
+                    return sib
+            return None
+
         for child in group.children:
             raw = raw_by_id.get(child.stage_id, {})
             first_parent = str(raw.get("firstParent") or "")
             target_branch = owner_branch.get(first_parent)
+            attach_after_id = first_parent
+
+            if (target_branch is None or target_branch is child) and child.is_parallel_branch:
+                matched = _match_branch_by_prefix(child)
+                if matched is not None:
+                    target_branch = matched
+                    attach_after_id = matched.children[-1].stage_id if matched.children else matched.stage_id
+
             if child.is_parallel_branch and target_branch is not None and target_branch is not child:
-                if first_parent not in nested_groups:
+                group_key = f"{target_branch.stage_id}:{attach_after_id}"
+                if group_key not in nested_groups:
                     sub = PipelineStage(
-                        stage_id=f"__nested_parallel_{first_parent}",
+                        stage_id=f"__nested_parallel_{target_branch.stage_id}_{attach_after_id}",
                         name="Parallel",
                         status=BuildStatus.SUCCESS,
                         duration_ms=0,
                         is_parallel_branch=False,
                         log_url="",
                     )
-                    nested_groups[first_parent] = sub
-                    # Insert right after first_parent inside target_branch.children if possible
+                    nested_groups[group_key] = sub
                     insert_idx = len(target_branch.children)
                     for idx, item in enumerate(target_branch.children):
-                        if item.stage_id == first_parent:
+                        if item.stage_id == attach_after_id:
                             insert_idx = idx + 1
                             break
                     target_branch.children.insert(insert_idx, sub)
-                nested_groups[first_parent].children.append(child)
-                _sync_group_status(nested_groups[first_parent])
+                nested_groups[group_key].children.append(child)
+                _sync_group_status(nested_groups[group_key])
             else:
                 kept.append(child)
 

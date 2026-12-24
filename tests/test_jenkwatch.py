@@ -198,6 +198,17 @@ def test_parse_blue_ocean_nodes_flattened_parallel_reparenting() -> None:
     assert [b.name for b in windows.children[2].children] == ["Package and Archive", "Sentry"]
 
 
+    # Also verify prefix-based reparenting when Blue Ocean sets firstParent to the outer fork
+    nodes_outer_fp = [dict(n) for n in nodes]
+    for n in nodes_outer_fp:
+        if n["id"] in ("13", "23"):
+            n["firstParent"] = "2"
+    stages_fp = parse_blue_ocean_nodes(nodes_outer_fp, run_url)
+    assert [b.name for b in stages_fp[1].children] == ["Debian12", "Windows"]
+    assert [b.name for b in stages_fp[1].children[0].children[2].children] == ["Package and Archive", "Sentry"]
+    assert [b.name for b in stages_fp[1].children[1].children[2].children] == ["Package and Archive", "Sentry"]
+
+
 def test_parse_wfapi_stages_and_blue_ocean_candidates() -> None:
     data = {
         "stages": [
