@@ -1,19 +1,130 @@
 # jenkwatch
 
-Cross-platform Vim-style TUI for monitoring and controlling self-hosted Jenkins builds.
+基于 [Textual](https://github.com/Textualize/textual) 构建的跨平台 Vim 风格 Jenkins 终端监控与控制工具（TUI）。无需频繁切换浏览器，即可在终端中实时监控自建 Jenkins 构建状态、查看流水线阶段日志、触发或中止构建，并接收跨平台桌面通知。
 
-## Features
+## 界面预览
 
-- **Project Picker (`a`)**: Browse Jenkins folders/views and check/uncheck jobs to monitor.
-- **Build Monitor Table**: Live progress bar, build result (`SUCCESS`, `FAILURE`, `ABORTED`, `BUILDING`), branch, build `#`, commit message, author, and parsed description.
-- **Rebuild (`r`)**: Trigger a rebuild for the selected job/branch (supports parameterized builds with default parameters).
-- **Console Log Viewer (`l` / `Enter`)**: View full console output with Vim navigation (`j/k/g/G/Ctrl+d/Ctrl+u`), live auto-refresh while building, and `/` search.
-- **Desktop Notifications**: Cross-platform system notifications (Windows / macOS / Linux) when a monitored build finishes.
-- **Vim-style Keybindings**: `j`/`k` (down/up), `g`/`G` (top/bottom), `r` (rebuild), `l`/`Enter` (logs), `a` (add/manage projects), `d` (remove), `R` (refresh), `/` (filter), `s` (settings), `q` (quit).
+**构建监控主面板**
 
-## Quick Start
+![构建监控主面板](assets/dashboard.png)
+
+**流水线阶段树与日志查看器**
+
+![流水线阶段树与日志查看器](assets/stage-tree.png)
+
+## 核心特性
+
+- **实时构建监控面板**：自动轮询监控已选任务与分支，展示构建号、状态（构建中 / 成功 / 失败 / 不稳定 / 已中止）、进度百分比、Git 提交信息、提交人、构建说明及时间，支持 `/` 实时过滤。
+- **项目选择器（`a`）**：浏览 Jenkins 文件夹与任务列表，支持 `/` 关键字搜索和空格键批量勾选需要监控的项目。
+- **流水线阶段树与日志查看器（`Enter` / `l`）**：
+  - `Enter` 打开类 Blue Ocean 的可折叠流水线阶段视图（左侧阶段树 + 右侧日志区），按需懒加载各阶段日志。
+  - `l` 直接查看完整控制台日志。
+  - 支持构建中日志自动跟踪（`f`）、关键词搜索（`/`）、日志导出（`e`）及完整的 Vim 滚动操作。
+- **构建控制（`r` / `p` / `x`）**：支持一键触发重建（自动沿用默认参数）、弹出参数表单进行带参构建，以及中止正在运行的构建。
+- **快捷外链与剪贴板集成**：支持在浏览器中快速打开 Jenkins 页面（`o`）、Git 仓库（`O`）、构建说明中的超链接（`u`），以及一键复制构建说明（`c`）或导出日志并复制文件路径（`e`）。
+- **跨平台桌面通知**：监控的构建结束时自动发送系统通知（Windows Toast / macOS `osascript` / Linux `notify-send`）。
+- **配置与主题持久化**：首次启动引导配置 Jenkins 连接信息与轮询策略，并自动保存所选监控项目及 TUI 主题。
+
+## 环境要求
+
+- Python `>= 3.11`
+- Linux 剪贴板功能依赖 `wl-copy`、`xclip` 或 `xsel`（任一即可）；Linux 桌面通知依赖 `notify-send`。
+
+## 安装与启动
+
+推荐使用 [`uv`](https://docs.astral.sh/uv/) 进行全局安装：
 
 ```bash
+# 从仓库根目录安装为全局命令行工具
 uv tool install .
+
+# 启动 jenkwatch
 jenkwatch
 ```
+
+或使用 `pip` 安装：
+
+```bash
+pip install .
+jenkwatch
+```
+
+从源码直接运行：
+
+```bash
+uv run jenkwatch
+```
+
+## 快速上手
+
+1. 运行 `jenkwatch`，首次启动如未配置连接信息会自动弹出 **设置（Settings）** 窗口。
+2. 填写 Jenkins 地址（`Jenkins URL`）、用户名（`Username`）与 `API Token`（在 Jenkins 右上角用户设置 → Security 中生成），按需调整轮询间隔（默认 8 秒，最小 3 秒）、TLS 校验与桌面通知开关并保存。
+3. 在主界面按 `a` 打开项目选择器，使用 `j`/`k` 移动、`Space` 勾选要监控的任务，按 `Enter` 确认保存即可开始实时监控。
+
+### 配置文件路径
+
+所有配置与监控项目列表均保存在本地 JSON 文件中：
+
+- **Windows**: `%APPDATA%\jenkwatch\config.json`
+- **macOS / Linux**: `$XDG_CONFIG_HOME/jenkwatch/config.json`（未设置 `XDG_CONFIG_HOME` 时为 `~/.config/jenkwatch/config.json`）
+
+## 快捷键一览
+
+### 主面板
+
+| 按键 | 功能 |
+| --- | --- |
+| `j` / `k` | 向下 / 向上移动光标 |
+| `g` / `G` | 跳转到顶部 / 底部 |
+| `Enter` | 打开流水线阶段树与日志视图 |
+| `l` | 打开完整控制台日志 |
+| `e` | 导出当前构建日志到临时文件并复制路径 |
+| `r` | 触发重建（使用默认参数） |
+| `p` | 填写参数并触发构建 |
+| `x` | 中止当前正在运行的构建 |
+| `o` / `O` | 在浏览器中打开 Jenkins 构建页 / Git 仓库页 |
+| `u` | 打开或选择复制构建说明中的超链接 |
+| `c` | 复制构建说明到剪贴板 |
+| `a` | 打开项目选择器（添加/管理监控项目） |
+| `d` | 从监控列表中移除当前选中项目 |
+| `R` | 立即手动刷新 |
+| `/` | 过滤项目 / 分支 / 提交信息（`Esc` 清除过滤） |
+| `s` | 打开设置窗口 |
+| `q` | 退出程序 |
+
+### 日志与阶段视图（`LogViewerScreen`）
+
+| 按键 | 功能 |
+| --- | --- |
+| `Tab` | 在左侧阶段树与右侧日志区之间切换焦点 |
+| `Ctrl+h` / `Ctrl+l` | 聚焦左侧阶段树 / 右侧日志区 |
+| `h` | 折叠阶段节点或返回阶段树 |
+| `Space` | 展开 / 折叠阶段节点 |
+| `Enter` | 加载选中阶段的日志 |
+| `j` / `k` | 下移 / 上移（或向下 / 向上滚动） |
+| `g` / `G` | 跳转到顶部 / 底部 |
+| `Ctrl+d` / `Ctrl+u` | 向下 / 向上翻半页 |
+| `f` | 开启 / 关闭构建日志自动跟踪（Follow） |
+| `/` | 在日志中搜索关键词 |
+| `e` | 导出当前日志到临时文件并复制路径 |
+| `r` | 刷新日志 |
+| `q` / `Esc` | 返回主面板 |
+
+### 项目选择器与链接选择器
+
+- **项目选择器（`a`）**：`j`/`k`/`g`/`G` 导航，`Space` 勾选/取消，`/` 搜索过滤，`Enter` 保存，`q`/`Esc` 取消。
+- **说明链接选择器（`u`）**：`j`/`k` 导航，`Enter`/`o` 在浏览器打开，`c`/`y` 复制链接，`q`/`Esc` 关闭。
+
+## 开发与测试
+
+```bash
+# 同步开发环境依赖
+uv sync
+
+# 运行测试
+uv run pytest
+```
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
