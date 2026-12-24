@@ -241,11 +241,13 @@ def _blue_ocean_run_candidates(build_url: str) -> list[str]:
 
 
 def parse_blue_ocean_nodes(nodes: list[dict[str, Any]], run_url: str) -> list[PipelineStage]:
-    """Parse Blue Ocean /nodes/ JSON into a hierarchical tree supporting nested parallel branches."""
+    """Parse Blue Ocean /nodes/ DAG JSON into a hierarchical tree using edges."""
     clean_run = run_url.rstrip("/")
     by_id: dict[str, PipelineStage] = {}
     raw_by_id: dict[str, dict[str, Any]] = {}
     order: list[str] = []
+    edges: dict[str, list[str]] = {}
+    in_degree: dict[str, int] = {}
 
     for node in nodes:
         node_id = str(node.get("id") or "")
@@ -263,62 +265,141 @@ def parse_blue_ocean_nodes(nodes: list[dict[str, Any]], run_url: str) -> list[Pi
         by_id[node_id] = stage
         raw_by_id[node_id] = node
         order.append(node_id)
-
-    # Identify children belonging to a PARALLEL branch or nested PARALLEL fork
-    attached: set[str] = set()
-    for node_id in order:
-        raw = raw_by_id[node_id]
-        node_type = str(raw.get("type") or "").upper()
-        first_parent = str(raw.get("firstParent") or "")
-        if not first_parent or first_parent not in by_id:
-            continue
-        parent_type = str(raw_by_id[first_parent].get("type") or "").upper()
-        # A stage inside a PARALLEL branch, or a nested PARALLEL inside a PARALLEL/STAGE
-        if parent_type == "PARALLEL":
-            by_id[first_parent].children.append(by_id[node_id])
-            attached.add(node_id)
-        elif node_type == "PARALLEL":
-            # Check if firstParent is a fork (multiple outgoing edges) or a container stage
-            parent_edges = raw_by_id[first_parent].get("edges") or []
-            if len(parent_edges) <= 1:
-                by_id[first_parent].children.append(by_id[node_id])
-                attached.add(node_id)
-
-    # Group top-level PARALLEL branches that share a common fork (firstParent or incoming multi-edge)
-    roots: list[PipelineStage] = []
-    parallel_groups: dict[str, PipelineStage] = {}
+        in_degree[node_id] = 0
 
     for node_id in order:
-        if node_id in attached:
-            continue
-        raw = raw_by_id[node_id]
-        node_type = str(raw.get("type") or "").upper()
-        first_parent = str(raw.get("firstParent") or "")
-        stage = by_id[node_id]
+        next_ids = [
+            str(e.get("id") or "")
+            for e in (raw_by_id[node_id].get("edges") or [])
+            if str(e.get("id") or "") in by_id
+        ]
+        edges[node_id] = next_ids
+        for nxt in next_ids:
+            in_degree[nxt] = in_degree.get(nxt, 0) + 1
 
-        if node_type == "PARALLEL":
-            group_key = first_parent or "__root_parallel__"
-            if group_key not in parallel_groups:
+    # If edges are absent (legacy/mock payload), fall back to firstParent grouping
+    has_any_edges = any(edges.values())
+    if not has_any_edges:
+        return _parse_blue_ocean_by_first_parent(order, by_id, raw_by_id)
+
+    visited: set[str] = set()
+
+    def _walk_chain(start_id: str, target_list: list[PipelineStage], stop_at_join: bool) -> str | None:
+        curr: str | None = start_id
+        while curr and curr in by_id:
+            if stop_at_join and in_degree.get(curr, 0) > 1:
+                return curr
+            if curr in visited:
+                return None
+            visited.add(curr)
+            stage = by_id[curr]
+            target_list.append(stage)
+
+            next_ids = edges.get(curr, [])
+            if len(next_ids) == 0:
+                return None
+            if len(next_ids) == 1:
+                curr = next_ids[0]
+                continue
+
+            # Fork: multiple parallel branches
+            if stage.name.lower() == "parallel" and not stage.is_parallel_branch:
+                group = stage
+            else:
                 group = PipelineStage(
-                    stage_id=f"__parallel_{group_key}",
+                    stage_id=f"__parallel_{curr}",
                     name="Parallel",
-                    status=stage.status,
-                    duration_ms=stage.duration_ms,
+                    status=BuildStatus.SUCCESS,
+                    duration_ms=0,
                     is_parallel_branch=False,
                     log_url="",
                 )
-                parallel_groups[group_key] = group
-                roots.append(group)
-            group = parallel_groups[group_key]
-            group.children.append(stage)
-            group.duration_ms = max(group.duration_ms, stage.duration_ms)
-            if stage.status == BuildStatus.FAILURE:
-                group.status = BuildStatus.FAILURE
-            elif stage.status == BuildStatus.BUILDING and group.status != BuildStatus.FAILURE:
-                group.status = BuildStatus.BUILDING
-        else:
-            roots.append(stage)
+                target_list.append(group)
 
+            join_candidates: list[str] = []
+            for branch_head_id in next_ids:
+                if branch_head_id in visited or branch_head_id not in by_id:
+                    continue
+                visited.add(branch_head_id)
+                branch_stage = by_id[branch_head_id]
+                group.children.append(branch_stage)
+                branch_next = edges.get(branch_head_id, [])
+                if len(branch_next) == 1:
+                    join_id = _walk_chain(branch_next[0], branch_stage.children, stop_at_join=True)
+                    if join_id:
+                        join_candidates.append(join_id)
+                elif len(branch_next) > 1:
+                    # Branch itself immediately forks
+                    sub_group = PipelineStage(
+                        stage_id=f"__parallel_{branch_head_id}",
+                        name="Parallel",
+                        status=BuildStatus.SUCCESS,
+                        duration_ms=0,
+                        is_parallel_branch=False,
+                        log_url="",
+                    )
+                    branch_stage.children.append(sub_group)
+                    for sub_id in branch_next:
+                        if sub_id not in visited and sub_id in by_id:
+                            visited.add(sub_id)
+                            sub_stage = by_id[sub_id]
+                            sub_group.children.append(sub_stage)
+                            for sn in edges.get(sub_id, []):
+                                j = _walk_chain(sn, sub_stage.children, stop_at_join=True)
+                                if j:
+                                    join_candidates.append(j)
+                    _sync_group_status(sub_group)
+                _sync_group_status(branch_stage)
+
+            _sync_group_status(group)
+            curr = join_candidates[0] if join_candidates else None
+        return None
+
+    roots: list[PipelineStage] = []
+    for node_id in order:
+        if node_id not in visited and in_degree.get(node_id, 0) == 0:
+            _walk_chain(node_id, roots, stop_at_join=False)
+    for node_id in order:
+        if node_id not in visited:
+            _walk_chain(node_id, roots, stop_at_join=False)
+    return roots
+
+
+def _sync_group_status(group: PipelineStage) -> None:
+    if not group.children:
+        return
+    statuses = [c.status for c in group.children]
+    if BuildStatus.FAILURE in statuses:
+        group.status = BuildStatus.FAILURE
+    elif BuildStatus.BUILDING in statuses:
+        group.status = BuildStatus.BUILDING
+    elif BuildStatus.ABORTED in statuses:
+        group.status = BuildStatus.ABORTED
+    elif BuildStatus.UNSTABLE in statuses:
+        group.status = BuildStatus.UNSTABLE
+    elif all(s == BuildStatus.SUCCESS for s in statuses):
+        group.status = BuildStatus.SUCCESS
+    group.duration_ms = max([group.duration_ms] + [c.duration_ms for c in group.children])
+
+
+def _parse_blue_ocean_by_first_parent(
+    order: list[str],
+    by_id: dict[str, PipelineStage],
+    raw_by_id: dict[str, dict[str, Any]],
+) -> list[PipelineStage]:
+    roots: list[PipelineStage] = []
+    attached: set[str] = set()
+    for node_id in order:
+        first_parent = str(raw_by_id[node_id].get("firstParent") or "")
+        if first_parent and first_parent in by_id:
+            parent_type = str(raw_by_id[first_parent].get("type") or "").upper()
+            node_type = str(raw_by_id[node_id].get("type") or "").upper()
+            if parent_type == "PARALLEL" or node_type == "PARALLEL":
+                by_id[first_parent].children.append(by_id[node_id])
+                attached.add(node_id)
+    for node_id in order:
+        if node_id not in attached:
+            roots.append(by_id[node_id])
     return roots
 
 
