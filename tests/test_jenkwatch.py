@@ -16,8 +16,8 @@ from jenkwatch.jenkins import (
     parse_description_links,
     parse_wfapi_stages,
 )
-from jenkwatch.models import BuildStatus, JobParameter
-from jenkwatch.screens import ParameterBuildScreen
+from jenkwatch.models import BuildRecord, BuildStatus, JobParameter
+from jenkwatch.screens import ParameterBuildScreen, export_build_log_to_temp
 
 
 def test_parse_description_with_html_link() -> None:
@@ -198,3 +198,28 @@ async def test_parameter_build_screen_submit(tmp_path: Path, monkeypatch) -> Non
         await pilot.click("#param-submit")
         await pilot.pause()
         assert submitted == {"ENV": "staging", "DRY_RUN": "true", "TAG": "v1.0.0"}
+
+
+def test_export_build_log_to_temp(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("TEMP", str(tmp_path))
+    monkeypatch.setenv("TMP", str(tmp_path))
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    rec = BuildRecord(
+        job_name="Folder/App",
+        job_url="https://ci.example.com/job/App/",
+        branch_name="feat/test",
+        target_url="https://ci.example.com/job/App/job/feat%2Ftest/",
+        build_number=99,
+        build_url="https://ci.example.com/job/App/job/feat%2Ftest/99/",
+        status=BuildStatus.FAILURE,
+        timestamp_ms=0,
+        estimated_duration_ms=0,
+        progress_pct=100,
+    )
+    out = export_build_log_to_temp(rec, "error line 1\nerror line 2")
+    assert out.exists()
+    assert out.name == "App_feat_test_99.log"
+    assert out.read_text(encoding="utf-8") == "error line 1\nerror line 2"

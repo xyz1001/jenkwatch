@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import tempfile
 import webbrowser
+from pathlib import Path
 
 from rich.text import Text
 from textual import on, work
@@ -338,6 +341,7 @@ class LogViewerScreen(Screen[None]):
         Binding("enter", "select_stage", "加载日志"),
         Binding("L", "show_full_log", "完整日志"),
         Binding("f", "toggle_follow", "自动跟踪"),
+        Binding("e", "export_log", "导出日志"),
         Binding("r", "refresh_log", "刷新"),
         Binding("slash", "focus_search", "搜索"),
     ]
@@ -373,10 +377,11 @@ class LogViewerScreen(Screen[None]):
     }
     """
 
-    def __init__(self, client: JenkinsClient, record: BuildRecord) -> None:
+    def __init__(self, client: JenkinsClient, record: BuildRecord, start_full: bool = False) -> None:
         super().__init__()
         self._client = client
         self._record = record
+        self._start_full = start_full
         self._offset = 0
         self._has_more = True
         self._follow = True
@@ -411,15 +416,15 @@ class LogViewerScreen(Screen[None]):
         await self._load_stages()
         tree = self.query_one("#stage-tree", Tree)
         log_view = self.query_one("#log-view", RichLog)
-        if self._has_stages:
-            tree.focus()
-            log_view.write("请从左侧阶段树选择节点并按 Enter 加载日志（Space 展开/折叠，L 加载完整日志）。")
-            self._update_meta("未加载日志 (按 Enter 加载)", is_live=(self._record.status == BuildStatus.BUILDING))
-        else:
+        if self._start_full or not self._has_stages:
             log_view.focus()
             self._log_loaded = True
             self._active_stage = None
             await self._fetch_full_chunk()
+        else:
+            tree.focus()
+            log_view.write("请从左侧阶段树选择节点并按 Enter 加载日志（Space 展开/折叠，L 加载完整日志，e 导出日志）。")
+            self._update_meta("未加载日志 (按 Enter 加载)", is_live=(self._record.status == BuildStatus.BUILDING))
 
         while True:
             await asyncio.sleep(2.5)
@@ -671,6 +676,43 @@ class LogViewerScreen(Screen[None]):
             await self._fetch_full_chunk()
         else:
             await self._fetch_stage_log(self._active_stage)
+
+    @work(exclusive=True)
+    async def action_export_log(self) -> None:
+        if self._log_loaded and self._lines:
+            content = "\n".join(self._lines)
+        else:
+            try:
+                if self._active_stage is not None and self._active_stage.log_url:
+                    content = await self._client.fetch_stage_log(self._active_stage)
+                else:
+                    content, _, _ = await self._client.fetch_console_log(self._record.build_url, start=0)
+            except Exception as exc:
+                self.app.notify(f"导出日志失败: {exc}", severity="error")
+                return
+        out_path = export_build_log_to_temp(self._record, content, stage=self._active_stage)
+        path_str = str(out_path)
+        if not copy_text_to_clipboard(path_str):
+            self.app.copy_to_clipboard(path_str)
+        self.app.notify(f"已导出日志并复制路径: {path_str}")
+
+
+def _sanitize_filename(name: str) -> str:
+    return re.sub(r'[<>:"/\\|?*\s]+', "_", name).strip("_") or "build"
+
+
+def export_build_log_to_temp(
+    record: BuildRecord, content: str, stage: PipelineStage | None = None
+) -> Path:
+    """Save build or stage log to a temp file and return its path."""
+    export_dir = Path(tempfile.gettempdir()) / "jenkwatch"
+    export_dir.mkdir(parents=True, exist_ok=True)
+    job = _sanitize_filename(record.short_job_name)
+    branch = _sanitize_filename(record.branch_name)
+    suffix = f"_{_sanitize_filename(stage.name)}" if stage else ""
+    out_path = export_dir / f"{job}_{branch}_{record.build_number}{suffix}.log"
+    out_path.write_text(content, encoding="utf-8")
+    return out_path
 
 
 class ParameterBuildScreen(ModalScreen[dict[str, str] | None]):

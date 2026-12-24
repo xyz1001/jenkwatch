@@ -23,6 +23,7 @@ from .screens import (
     ParameterBuildScreen,
     ProjectPickerScreen,
     SettingsScreen,
+    export_build_log_to_temp,
 )
 
 
@@ -58,8 +59,9 @@ class JenkWatchApp(App[None]):
         Binding("k", "cursor_up", "上移", show=False),
         Binding("g", "cursor_top", "顶部", show=False),
         Binding("G", "cursor_bottom", "底部", show=False),
-        Binding("enter", "open_logs", "查看日志"),
-        Binding("l", "open_logs", "查看日志"),
+        Binding("enter", "open_stages", "阶段视图"),
+        Binding("l", "open_full_logs", "完整日志"),
+        Binding("e", "export_log", "导出日志"),
         Binding("o", "open_jenkins_web", "打开Jenkins"),
         Binding("O", "open_git_web", "打开Git"),
         Binding("u", "open_desc_links", "说明链接"),
@@ -363,12 +365,39 @@ class JenkWatchApp(App[None]):
     def _on_filter_submitted(self) -> None:
         self.query_one("#builds-table", DataTable).focus()
 
-    def action_open_logs(self) -> None:
+    @on(DataTable.RowSelected, "#builds-table")
+    def _on_row_selected(self) -> None:
+        self.action_open_stages()
+
+    def action_open_stages(self) -> None:
         rec = self._selected_record()
         if not rec or not self.client:
             self.notify("请先选择一个构建记录", severity="warning")
             return
-        self.push_screen(LogViewerScreen(self.client, rec))
+        self.push_screen(LogViewerScreen(self.client, rec, start_full=False))
+
+    def action_open_full_logs(self) -> None:
+        rec = self._selected_record()
+        if not rec or not self.client:
+            self.notify("请先选择一个构建记录", severity="warning")
+            return
+        self.push_screen(LogViewerScreen(self.client, rec, start_full=True))
+
+    @work(exclusive=True)
+    async def action_export_log(self) -> None:
+        rec = self._selected_record()
+        if not rec or not self.client:
+            self.notify("请先选择一个构建记录", severity="warning")
+            return
+        try:
+            content, _, _ = await self.client.fetch_console_log(rec.build_url, start=0)
+            out_path = export_build_log_to_temp(rec, content)
+            path_str = str(out_path)
+            if not copy_text_to_clipboard(path_str):
+                self.copy_to_clipboard(path_str)
+            self.notify(f"已导出日志并复制路径: {path_str}")
+        except Exception as exc:
+            self.notify(f"导出日志失败: {exc}", severity="error")
 
     def action_open_jenkins_web(self) -> None:
         rec = self._selected_record()
