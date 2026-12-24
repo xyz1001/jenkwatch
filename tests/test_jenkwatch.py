@@ -92,6 +92,7 @@ def test_config_roundtrip(tmp_path: Path) -> None:
         verify_tls=False,
         poll_interval_sec=5,
         notify_on_complete=True,
+        theme="nord",
         monitored_jobs=[MonitoredJob(name="MyApp", url="https://jenkins.example.com/job/MyApp/")],
     )
     cfg.save(cfg_path)
@@ -101,6 +102,7 @@ def test_config_roundtrip(tmp_path: Path) -> None:
     assert loaded.api_token == "secret-token"
     assert loaded.verify_tls is False
     assert loaded.poll_interval_sec == 5
+    assert loaded.theme == "nord"
     assert len(loaded.monitored_jobs) == 1
     assert loaded.monitored_jobs[0].name == "MyApp"
 
@@ -121,3 +123,6 @@ async def test_tui_app_launches_cleanly(tmp_path: Path, monkeypatch) -> None:
         await pilot.press("escape")
         await pilot.pause()
         assert app.query_one("#builds-table") is not None
+        app.theme = "nord"
+        await pilot.pause()
+        assert AppConfig.load().theme == "nord"

@@ -103,6 +103,8 @@ class JenkWatchApp(App[None]):
     def __init__(self) -> None:
         super().__init__()
         self.config = AppConfig.load()
+        if self.config.theme:
+            self.theme = self.config.theme
         self.client: JenkinsClient | None = None
         self._records: dict[str, BuildRecord] = {}
         self._visible_keys: list[str] = []
@@ -110,6 +112,11 @@ class JenkWatchApp(App[None]):
         self._initial_sync_done = False
         self._filter_text = ""
         self._poll_task: asyncio.Task[None] | None = None
+
+    def watch_theme(self, new_theme: str) -> None:
+        if hasattr(self, "config") and new_theme and new_theme != self.config.theme:
+            self.config.theme = new_theme
+            self.config.save()
 
     def compose(self) -> ComposeResult:
         yield Input(placeholder="过滤项目/分支/提交 (Enter 确认, Esc 清除)...", id="filter-input")

@@ -35,6 +35,7 @@ class AppConfig:
     verify_tls: bool = True
     poll_interval_sec: int = 8
     notify_on_complete: bool = True
+    theme: str = ""
     monitored_jobs: list[MonitoredJob] = field(default_factory=list)
 
     @property
@@ -68,5 +69,6 @@ class AppConfig:
             verify_tls=raw.get("verify_tls", True),
             poll_interval_sec=max(3, int(raw.get("poll_interval_sec", 8))),
             notify_on_complete=bool(raw.get("notify_on_complete", True)),
+            theme=str(raw.get("theme", "")),
             monitored_jobs=jobs,
         )

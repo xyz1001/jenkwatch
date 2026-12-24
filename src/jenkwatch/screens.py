@@ -119,6 +119,7 @@ class SettingsScreen(ModalScreen[AppConfig | None]):
             verify_tls=verify_tls,
             poll_interval_sec=poll_sec,
             notify_on_complete=notify,
+            theme=self._config.theme,
             monitored_jobs=list(self._config.monitored_jobs),
         )
         self.dismiss(updated)
