@@ -15,7 +15,6 @@ from textual.widgets import (
     Button,
     Checkbox,
     Footer,
-    Header,
     Input,
     Label,
     OptionList,
@@ -363,7 +362,6 @@ class LogViewerScreen(Screen[None]):
         self._poll_task: asyncio.Task[None] | None = None
 
     def compose(self) -> ComposeResult:
-        yield Header()
         yield Static(
             f"{self._record.short_job_name} [{self._record.branch_name}] #{self._record.build_number} | 加载中...",
             id="log-meta",

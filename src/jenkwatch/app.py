@@ -10,7 +10,7 @@ from rich.text import Text
 from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.widgets import DataTable, Footer, Header, Input, Static
+from textual.widgets import DataTable, Footer, Input, Static
 
 from .clipboard import copy_text_to_clipboard
 from .config import AppConfig, MonitoredJob
@@ -48,7 +48,6 @@ class JenkWatchApp(App[None]):
     """Cross-platform Vim-style Jenkins TUI."""
 
     TITLE = "jenkwatch"
-    SUB_TITLE = "Jenkins CI 监控面板"
 
     BINDINGS = [
         Binding("j", "cursor_down", "下移", show=False),
@@ -113,7 +112,6 @@ class JenkWatchApp(App[None]):
         self._poll_task: asyncio.Task[None] | None = None
 
     def compose(self) -> ComposeResult:
-        yield Header()
         yield Static("就绪", id="status-bar")
         yield Input(placeholder="过滤项目/分支/提交 (Enter 确认, Esc 清除)...", id="filter-input")
         yield DataTable(id="builds-table", cursor_type="row")
