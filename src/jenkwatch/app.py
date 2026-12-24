@@ -70,10 +70,14 @@ class JenkWatchApp(App[None]):
 
     DEFAULT_CSS = """
     #status-bar {
+        display: none;
         height: 1;
         background: $panel;
         color: $text-muted;
         padding: 0 1;
+    }
+    #status-bar.visible {
+        display: block;
     }
     #filter-input {
         display: none;
@@ -167,14 +171,15 @@ class JenkWatchApp(App[None]):
         status_bar = self.query_one("#status-bar", Static)
         if not self.client or not self.config.is_configured:
             status_bar.update("未配置 Jenkins，按 s 打开设置")
+            status_bar.add_class("visible")
             return
         if not self.config.monitored_jobs:
             status_bar.update("尚未添加监控项目，按 a 从 Jenkins 目录勾选项目")
+            status_bar.add_class("visible")
             self._records.clear()
             self._render_table()
             return
 
-        status_bar.update(f"正在同步 {len(self.config.monitored_jobs)} 个项目...")
         tasks = [
             self.client.fetch_job_builds(job.url, job.name)
             for job in self.config.monitored_jobs
@@ -195,11 +200,11 @@ class JenkWatchApp(App[None]):
         self._initial_sync_done = True
         self._render_table()
 
-        now_str = datetime.now().strftime("%H:%M:%S")
-        err_note = f" | 失败 {errors} 个" if errors else ""
-        status_bar.update(
-            f"监控中: {len(self._records)} 条构建 | 上次刷新: {now_str}{err_note}"
-        )
+        if errors:
+            status_bar.update(f"同步完成: {errors} 个项目拉取失败")
+            status_bar.add_class("visible")
+        else:
+            status_bar.remove_class("visible")
 
     async def _check_notify(self, rec: BuildRecord) -> None:
         prev = self._last_build_states.get(rec.build_key)
