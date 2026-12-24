@@ -329,6 +329,8 @@ class LogViewerScreen(Screen[None]):
         Binding("escape", "close", "返回"),
         Binding("q", "close", "返回"),
         Binding("tab", "toggle_pane", "切换面板"),
+        Binding("ctrl+h", "focus_tree", "左侧阶段树", show=False),
+        Binding("ctrl+l", "focus_log", "右侧日志区", show=False),
         Binding("h", "collapse_or_tree", "折叠/树", show=False),
         Binding("j", "nav_down", "下移/下滚", show=False),
         Binding("k", "nav_up", "上移/上滚", show=False),
@@ -560,6 +562,14 @@ class LogViewerScreen(Screen[None]):
             log_view.focus()
         else:
             tree.focus()
+
+    def action_focus_tree(self) -> None:
+        tree = self.query_one("#stage-tree", Tree)
+        if tree.has_class("visible"):
+            tree.focus()
+
+    def action_focus_log(self) -> None:
+        self.query_one("#log-view", RichLog).focus()
 
     def action_collapse_or_tree(self) -> None:
         tree = self.query_one("#stage-tree", Tree)
