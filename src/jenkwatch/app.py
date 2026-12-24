@@ -112,11 +112,11 @@ class JenkWatchApp(App[None]):
         self._poll_task: asyncio.Task[None] | None = None
 
     def compose(self) -> ComposeResult:
-        yield Static("就绪", id="status-bar")
         yield Input(placeholder="过滤项目/分支/提交 (Enter 确认, Esc 清除)...", id="filter-input")
         yield DataTable(id="builds-table", cursor_type="row")
         yield Static("提交: -", id="commit-bar")
         yield Static("说明: -", id="detail-bar")
+        yield Static("就绪", id="status-bar")
         yield Footer()
 
     def on_mount(self) -> None:
