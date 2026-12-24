@@ -330,7 +330,6 @@ class LogViewerScreen(Screen[None]):
         Binding("q", "close", "返回"),
         Binding("tab", "toggle_pane", "切换面板"),
         Binding("h", "collapse_or_tree", "折叠/树", show=False),
-        Binding("l", "expand_or_log", "展开/日志", show=False),
         Binding("j", "nav_down", "下移/下滚", show=False),
         Binding("k", "nav_up", "上移/上滚", show=False),
         Binding("g", "nav_top", "顶部"),
@@ -339,7 +338,6 @@ class LogViewerScreen(Screen[None]):
         Binding("ctrl+u", "page_up", "上翻半页"),
         Binding("space", "toggle_expand", "展开/折叠"),
         Binding("enter", "select_stage", "加载日志"),
-        Binding("L", "show_full_log", "完整日志"),
         Binding("f", "toggle_follow", "自动跟踪"),
         Binding("e", "export_log", "导出日志"),
         Binding("r", "refresh_log", "刷新"),
@@ -423,7 +421,7 @@ class LogViewerScreen(Screen[None]):
             await self._fetch_full_chunk()
         else:
             tree.focus()
-            log_view.write("请从左侧阶段树选择节点并按 Enter 加载日志（Space 展开/折叠，L 加载完整日志，e 导出日志）。")
+            log_view.write("请从左侧阶段树选择节点并按 Enter 加载日志（Space 展开/折叠，e 导出日志）。")
             self._update_meta("未加载日志 (按 Enter 加载)", is_live=(self._record.status == BuildStatus.BUILDING))
 
         while True:
@@ -572,15 +570,6 @@ class LogViewerScreen(Screen[None]):
         elif tree.has_class("visible"):
             tree.focus()
 
-    def action_expand_or_log(self) -> None:
-        tree = self.query_one("#stage-tree", Tree)
-        if tree.has_focus:
-            node = tree.cursor_node
-            if node and node.allow_expand and not node.is_expanded:
-                node.expand()
-            else:
-                self.query_one("#log-view", RichLog).focus()
-
     def action_toggle_expand(self) -> None:
         tree = self.query_one("#stage-tree", Tree)
         if tree.has_focus and tree.cursor_node and tree.cursor_node.allow_expand:
@@ -631,35 +620,34 @@ class LogViewerScreen(Screen[None]):
     def action_page_up(self) -> None:
         self.query_one("#log-view", RichLog).scroll_page_up(animate=False)
 
-    @work(exclusive=True)
-    async def action_select_stage(self) -> None:
+    @on(Tree.NodeSelected, "#stage-tree")
+    def _on_tree_node_selected(self, event: Tree.NodeSelected[PipelineStage | None]) -> None:
+        self._load_tree_node(event.node)
+
+    def action_select_stage(self) -> None:
         tree = self.query_one("#stage-tree", Tree)
         if not tree.has_focus or tree.cursor_node is None:
             return
-        selected = tree.cursor_node.data
+        self._load_tree_node(tree.cursor_node)
+
+    @work(exclusive=True)
+    async def _load_tree_node(self, node: TreeNode[PipelineStage | None]) -> None:
+        selected = node.data
         if isinstance(selected, PipelineStage) and not selected.log_url and selected.children:
-            tree.cursor_node.toggle()
+            node.toggle()
             return
         self._active_stage = selected
         self._log_loaded = True
         self._lines = []
         self._offset = 0
         self._has_more = True
-        self.query_one("#log-view", RichLog).clear()
+        log_view = self.query_one("#log-view", RichLog)
+        log_view.clear()
+        log_view.focus()
         if selected is None:
             await self._fetch_full_chunk()
         else:
             await self._fetch_stage_log(selected)
-
-    @work(exclusive=True)
-    async def action_show_full_log(self) -> None:
-        self._active_stage = None
-        self._log_loaded = True
-        self._lines = []
-        self._offset = 0
-        self._has_more = True
-        self.query_one("#log-view", RichLog).clear()
-        await self._fetch_full_chunk()
 
     def action_toggle_follow(self) -> None:
         self._follow = not self._follow

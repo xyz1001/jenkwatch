@@ -753,6 +753,27 @@ class JenkinsClient:
         """Fetch log output for a single pipeline stage or parallel branch."""
         if not stage.log_url:
             return ""
+        # For Blue Ocean node logs, try /steps/ first so parallel branches with identical names stay isolated
+        if stage.log_url.endswith("/log/"):
+            steps_url = stage.log_url[:-4] + "steps/"
+            try:
+                steps_resp = await self._client.get(steps_url)
+                if steps_resp.status_code == 200:
+                    steps = steps_resp.json()
+                    if isinstance(steps, list) and steps:
+                        chunks: list[str] = []
+                        for step in steps:
+                            step_id = str(step.get("id") or "")
+                            if not step_id:
+                                continue
+                            step_log_resp = await self._client.get(f"{steps_url}{step_id}/log/")
+                            if step_log_resp.status_code == 200 and step_log_resp.text:
+                                chunks.append(step_log_resp.text.rstrip("\n"))
+                        if chunks:
+                            return "\n".join(chunks)
+            except httpx.HTTPError:
+                pass
+
         resp = await self._client.get(stage.log_url)
         resp.raise_for_status()
         content_type = resp.headers.get("content-type", "")
