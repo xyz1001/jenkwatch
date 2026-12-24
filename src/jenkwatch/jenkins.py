@@ -241,31 +241,85 @@ def _blue_ocean_run_candidates(build_url: str) -> list[str]:
 
 
 def parse_blue_ocean_nodes(nodes: list[dict[str, Any]], run_url: str) -> list[PipelineStage]:
-    """Parse Blue Ocean /nodes/ JSON into sequential stages with nested parallel branches."""
+    """Parse Blue Ocean /nodes/ JSON into a hierarchical tree supporting nested parallel branches."""
     clean_run = run_url.rstrip("/")
-    stages: list[PipelineStage] = []
     by_id: dict[str, PipelineStage] = {}
+    raw_by_id: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
 
     for node in nodes:
         node_id = str(node.get("id") or "")
         if not node_id:
             continue
         node_type = str(node.get("type") or "").upper()
-        first_parent = str(node.get("firstParent") or "")
         stage = PipelineStage(
             stage_id=node_id,
             name=str(node.get("displayName") or node_id),
             status=_map_stage_status(node.get("result"), node.get("state")),
             duration_ms=int(node.get("durationInMillis") or 0),
-            is_parallel_branch=(node_type == "PARALLEL" and bool(first_parent)),
+            is_parallel_branch=(node_type == "PARALLEL"),
             log_url=f"{clean_run}/nodes/{node_id}/log/",
         )
         by_id[node_id] = stage
-        if node_type == "PARALLEL" and first_parent and first_parent in by_id:
-            by_id[first_parent].children.append(stage)
+        raw_by_id[node_id] = node
+        order.append(node_id)
+
+    # Identify children belonging to a PARALLEL branch or nested PARALLEL fork
+    attached: set[str] = set()
+    for node_id in order:
+        raw = raw_by_id[node_id]
+        node_type = str(raw.get("type") or "").upper()
+        first_parent = str(raw.get("firstParent") or "")
+        if not first_parent or first_parent not in by_id:
+            continue
+        parent_type = str(raw_by_id[first_parent].get("type") or "").upper()
+        # A stage inside a PARALLEL branch, or a nested PARALLEL inside a PARALLEL/STAGE
+        if parent_type == "PARALLEL":
+            by_id[first_parent].children.append(by_id[node_id])
+            attached.add(node_id)
+        elif node_type == "PARALLEL":
+            # Check if firstParent is a fork (multiple outgoing edges) or a container stage
+            parent_edges = raw_by_id[first_parent].get("edges") or []
+            if len(parent_edges) <= 1:
+                by_id[first_parent].children.append(by_id[node_id])
+                attached.add(node_id)
+
+    # Group top-level PARALLEL branches that share a common fork (firstParent or incoming multi-edge)
+    roots: list[PipelineStage] = []
+    parallel_groups: dict[str, PipelineStage] = {}
+
+    for node_id in order:
+        if node_id in attached:
+            continue
+        raw = raw_by_id[node_id]
+        node_type = str(raw.get("type") or "").upper()
+        first_parent = str(raw.get("firstParent") or "")
+        stage = by_id[node_id]
+
+        if node_type == "PARALLEL":
+            group_key = first_parent or "__root_parallel__"
+            if group_key not in parallel_groups:
+                group = PipelineStage(
+                    stage_id=f"__parallel_{group_key}",
+                    name="Parallel",
+                    status=stage.status,
+                    duration_ms=stage.duration_ms,
+                    is_parallel_branch=False,
+                    log_url="",
+                )
+                parallel_groups[group_key] = group
+                roots.append(group)
+            group = parallel_groups[group_key]
+            group.children.append(stage)
+            group.duration_ms = max(group.duration_ms, stage.duration_ms)
+            if stage.status == BuildStatus.FAILURE:
+                group.status = BuildStatus.FAILURE
+            elif stage.status == BuildStatus.BUILDING and group.status != BuildStatus.FAILURE:
+                group.status = BuildStatus.BUILDING
         else:
-            stages.append(stage)
-    return stages
+            roots.append(stage)
+
+    return roots
 
 
 def parse_wfapi_stages(data: dict[str, Any], build_url: str) -> list[PipelineStage]:

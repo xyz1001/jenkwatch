@@ -21,8 +21,10 @@ from textual.widgets import (
     RichLog,
     Select,
     Static,
+    Tree,
 )
 from textual.widgets.option_list import Option
+from textual.widgets.tree import TreeNode
 
 from .clipboard import copy_text_to_clipboard
 from .config import AppConfig, MonitoredJob
@@ -318,22 +320,22 @@ class ProjectPickerScreen(ModalScreen[list[MonitoredJob] | None]):
 
 
 class LogViewerScreen(Screen[None]):
-    """Blue Ocean-style Pipeline stage + parallel branch & console log viewer."""
+    """Blue Ocean-style collapsible Pipeline stage tree & lazy log viewer."""
 
     BINDINGS = [
         Binding("escape", "close", "返回"),
         Binding("q", "close", "返回"),
         Binding("tab", "toggle_pane", "切换面板"),
-        Binding("h", "focus_stages", "阶段列表", show=False),
-        Binding("l", "focus_log", "日志区", show=False),
+        Binding("h", "collapse_or_tree", "折叠/树", show=False),
+        Binding("l", "expand_or_log", "展开/日志", show=False),
         Binding("j", "nav_down", "下移/下滚", show=False),
         Binding("k", "nav_up", "上移/上滚", show=False),
         Binding("g", "nav_top", "顶部"),
         Binding("G", "nav_bottom", "底部"),
         Binding("ctrl+d", "page_down", "下翻半页"),
         Binding("ctrl+u", "page_up", "上翻半页"),
-        Binding("enter", "select_stage", "查看阶段日志", show=False),
-        Binding("space", "select_stage", "查看阶段日志", show=False),
+        Binding("space", "toggle_expand", "展开/折叠"),
+        Binding("enter", "select_stage", "加载日志"),
         Binding("L", "show_full_log", "完整日志"),
         Binding("f", "toggle_follow", "自动跟踪"),
         Binding("r", "refresh_log", "刷新"),
@@ -356,13 +358,13 @@ class LogViewerScreen(Screen[None]):
     #log-body {
         height: 1fr;
     }
-    #stage-list {
-        width: 36;
+    #stage-tree {
+        width: 40;
         height: 1fr;
         border-right: solid $panel;
         display: none;
     }
-    #stage-list.visible {
+    #stage-tree.visible {
         display: block;
     }
     #log-view {
@@ -381,21 +383,24 @@ class LogViewerScreen(Screen[None]):
         self._lines: list[str] = []
         self._search_query = ""
         self._poll_task: asyncio.Task[None] | None = None
-        self._stage_entries: list[PipelineStage | None] = []
+        self._has_stages = False
+        self._log_loaded = False
         self._active_stage: PipelineStage | None = None
 
     def compose(self) -> ComposeResult:
         yield Static(
-            f"{self._record.short_job_name} [{self._record.branch_name}] #{self._record.build_number} | 加载中...",
+            f"{self._record.short_job_name} [{self._record.branch_name}] #{self._record.build_number} | 加载阶段中...",
             id="log-meta",
         )
         yield Input(placeholder="搜索日志关键字 (Enter 确认, Esc 关闭搜索)...", id="log-search")
         with Horizontal(id="log-body"):
-            yield OptionList(id="stage-list")
+            yield Tree("Pipeline", id="stage-tree")
             yield RichLog(id="log-view", highlight=True, markup=False, wrap=True, auto_scroll=True)
         yield Footer()
 
     def on_mount(self) -> None:
+        tree = self.query_one("#stage-tree", Tree)
+        tree.show_root = False
         self._poll_task = asyncio.create_task(self._init_and_stream())
 
     def on_unmount(self) -> None:
@@ -404,54 +409,64 @@ class LogViewerScreen(Screen[None]):
 
     async def _init_and_stream(self) -> None:
         await self._load_stages()
-        stage_list = self.query_one("#stage-list", OptionList)
-        if self._stage_entries:
-            stage_list.focus()
+        tree = self.query_one("#stage-tree", Tree)
+        log_view = self.query_one("#log-view", RichLog)
+        if self._has_stages:
+            tree.focus()
+            log_view.write("请从左侧阶段树选择节点并按 Enter 加载日志（Space 展开/折叠，L 加载完整日志）。")
+            self._update_meta("未加载日志 (按 Enter 加载)", is_live=(self._record.status == BuildStatus.BUILDING))
         else:
-            self.query_one("#log-view", RichLog).focus()
+            log_view.focus()
+            self._log_loaded = True
+            self._active_stage = None
+            await self._fetch_full_chunk()
 
         while True:
-            if self._active_stage is None:
-                await self._fetch_full_chunk()
-                if not self._has_more:
-                    break
-            else:
-                await self._fetch_stage_log(self._active_stage)
+            await asyncio.sleep(2.5)
+            if self._has_stages and self._record.status == BuildStatus.BUILDING:
+                await self._load_stages()
+            if not self._log_loaded:
                 if self._record.status != BuildStatus.BUILDING:
                     break
-                await self._load_stages()
-            await asyncio.sleep(2.5)
+                continue
+            if self._active_stage is None:
+                if self._has_more:
+                    await self._fetch_full_chunk()
+                elif self._record.status != BuildStatus.BUILDING:
+                    break
+            else:
+                if self._record.status == BuildStatus.BUILDING:
+                    await self._fetch_stage_log(self._active_stage)
+                else:
+                    break
 
     async def _load_stages(self) -> None:
         stages = await self._client.fetch_pipeline_stages(self._record.build_url)
-        stage_list = self.query_one("#stage-list", OptionList)
+        tree = self.query_one("#stage-tree", Tree)
         if not stages:
-            stage_list.remove_class("visible")
-            self._stage_entries = []
+            tree.remove_class("visible")
+            self._has_stages = False
             return
 
-        prev_idx = stage_list.highlighted or 0
-        stage_list.clear_options()
-        self._stage_entries = [None]
-        stage_list.add_option(Option(Text("▸ 完整控制台日志 (Full)", style="bold cyan"), id="__full__"))
-
+        self._has_stages = True
+        tree.clear()
+        tree.root.add_leaf(Text("▸ 完整控制台日志 (Full)", style="bold cyan"), data=None)
         for stage in stages:
-            self._stage_entries.append(stage)
-            stage_list.add_option(Option(self._format_stage_option(stage, prefix=""), id=stage.stage_id))
-            total_branches = len(stage.children)
-            for idx, branch in enumerate(stage.children):
-                connector = "└─ " if idx == total_branches - 1 else "├─ "
-                self._stage_entries.append(branch)
-                stage_list.add_option(
-                    Option(self._format_stage_option(branch, prefix=f"  {connector}"), id=branch.stage_id)
-                )
+            self._add_stage_node(tree.root, stage)
+        tree.root.expand()
+        tree.add_class("visible")
 
-        stage_list.add_class("visible")
-        if self._stage_entries:
-            stage_list.highlighted = min(prev_idx, len(self._stage_entries) - 1)
+    def _add_stage_node(self, parent: TreeNode[PipelineStage | None], stage: PipelineStage) -> None:
+        label = self._format_stage_label(stage)
+        if stage.children:
+            node = parent.add(label, data=stage, expand=True)
+            for child in stage.children:
+                self._add_stage_node(node, child)
+        else:
+            parent.add_leaf(label, data=stage)
 
     @staticmethod
-    def _format_stage_option(stage: PipelineStage, prefix: str) -> Text:
+    def _format_stage_label(stage: PipelineStage) -> Text:
         icons = {
             BuildStatus.SUCCESS: ("✓ ", "bold green"),
             BuildStatus.FAILURE: ("✗ ", "bold red"),
@@ -463,7 +478,7 @@ class LogViewerScreen(Screen[None]):
         icon, style = icons.get(stage.status, ("○ ", "dim"))
         dur = f" ({stage.duration_ms / 1000:.1f}s)" if stage.duration_ms > 0 else ""
         parallel_tag = " [并行]" if stage.children else ""
-        return Text.assemble(prefix, (icon, style), stage.name, (parallel_tag, "cyan"), (dur, "dim"))
+        return Text.assemble((icon, style), stage.name, (parallel_tag, "cyan"), (dur, "dim"))
 
     async def _fetch_full_chunk(self) -> None:
         meta = self.query_one("#log-meta", Static)
@@ -488,6 +503,12 @@ class LogViewerScreen(Screen[None]):
 
     async def _fetch_stage_log(self, stage: PipelineStage) -> None:
         meta = self.query_one("#log-meta", Static)
+        if not stage.log_url:
+            self._lines = []
+            self.query_one("#log-view", RichLog).clear()
+            self.query_one("#log-view", RichLog).write("该分组节点无独立日志，请展开并选择其子阶段。")
+            self._update_meta(stage.name, is_live=False)
+            return
         try:
             text = await self._client.fetch_stage_log(stage)
             self._lines = text.splitlines()
@@ -526,23 +547,38 @@ class LogViewerScreen(Screen[None]):
         self.app.pop_screen()
 
     def action_toggle_pane(self) -> None:
-        stage_list = self.query_one("#stage-list", OptionList)
+        tree = self.query_one("#stage-tree", Tree)
         log_view = self.query_one("#log-view", RichLog)
-        if not stage_list.has_class("visible"):
+        if not tree.has_class("visible"):
             log_view.focus()
             return
-        if stage_list.has_focus:
+        if tree.has_focus:
             log_view.focus()
         else:
-            stage_list.focus()
+            tree.focus()
 
-    def action_focus_stages(self) -> None:
-        stage_list = self.query_one("#stage-list", OptionList)
-        if stage_list.has_class("visible"):
-            stage_list.focus()
+    def action_collapse_or_tree(self) -> None:
+        tree = self.query_one("#stage-tree", Tree)
+        if tree.has_focus:
+            node = tree.cursor_node
+            if node and node.allow_expand and node.is_expanded:
+                node.collapse()
+        elif tree.has_class("visible"):
+            tree.focus()
 
-    def action_focus_log(self) -> None:
-        self.query_one("#log-view", RichLog).focus()
+    def action_expand_or_log(self) -> None:
+        tree = self.query_one("#stage-tree", Tree)
+        if tree.has_focus:
+            node = tree.cursor_node
+            if node and node.allow_expand and not node.is_expanded:
+                node.expand()
+            else:
+                self.query_one("#log-view", RichLog).focus()
+
+    def action_toggle_expand(self) -> None:
+        tree = self.query_one("#stage-tree", Tree)
+        if tree.has_focus and tree.cursor_node and tree.cursor_node.allow_expand:
+            tree.cursor_node.toggle()
 
     def action_focus_search(self) -> None:
         search = self.query_one("#log-search", Input)
@@ -556,30 +592,30 @@ class LogViewerScreen(Screen[None]):
         self.query_one("#log-view", RichLog).focus()
 
     def action_nav_down(self) -> None:
-        stage_list = self.query_one("#stage-list", OptionList)
-        if stage_list.has_focus:
-            stage_list.action_cursor_down()
+        tree = self.query_one("#stage-tree", Tree)
+        if tree.has_focus:
+            tree.action_cursor_down()
         else:
             self.query_one("#log-view", RichLog).scroll_down(animate=False)
 
     def action_nav_up(self) -> None:
-        stage_list = self.query_one("#stage-list", OptionList)
-        if stage_list.has_focus:
-            stage_list.action_cursor_up()
+        tree = self.query_one("#stage-tree", Tree)
+        if tree.has_focus:
+            tree.action_cursor_up()
         else:
             self.query_one("#log-view", RichLog).scroll_up(animate=False)
 
     def action_nav_top(self) -> None:
-        stage_list = self.query_one("#stage-list", OptionList)
-        if stage_list.has_focus and self._stage_entries:
-            stage_list.highlighted = 0
+        tree = self.query_one("#stage-tree", Tree)
+        if tree.has_focus:
+            tree.move_cursor_to_line(0)
         else:
             self.query_one("#log-view", RichLog).scroll_home(animate=False)
 
     def action_nav_bottom(self) -> None:
-        stage_list = self.query_one("#stage-list", OptionList)
-        if stage_list.has_focus and self._stage_entries:
-            stage_list.highlighted = len(self._stage_entries) - 1
+        tree = self.query_one("#stage-tree", Tree)
+        if tree.has_focus:
+            tree.move_cursor_to_line(max(0, tree.last_line))
         else:
             self.query_one("#log-view", RichLog).scroll_end(animate=False)
 
@@ -591,14 +627,15 @@ class LogViewerScreen(Screen[None]):
 
     @work(exclusive=True)
     async def action_select_stage(self) -> None:
-        stage_list = self.query_one("#stage-list", OptionList)
-        if not stage_list.has_focus or stage_list.highlighted is None:
+        tree = self.query_one("#stage-tree", Tree)
+        if not tree.has_focus or tree.cursor_node is None:
             return
-        idx = stage_list.highlighted
-        if idx < 0 or idx >= len(self._stage_entries):
+        selected = tree.cursor_node.data
+        if isinstance(selected, PipelineStage) and not selected.log_url and selected.children:
+            tree.cursor_node.toggle()
             return
-        selected = self._stage_entries[idx]
         self._active_stage = selected
+        self._log_loaded = True
         self._lines = []
         self._offset = 0
         self._has_more = True
@@ -611,13 +648,11 @@ class LogViewerScreen(Screen[None]):
     @work(exclusive=True)
     async def action_show_full_log(self) -> None:
         self._active_stage = None
+        self._log_loaded = True
         self._lines = []
         self._offset = 0
         self._has_more = True
         self.query_one("#log-view", RichLog).clear()
-        stage_list = self.query_one("#stage-list", OptionList)
-        if self._stage_entries:
-            stage_list.highlighted = 0
         await self._fetch_full_chunk()
 
     def action_toggle_follow(self) -> None:
@@ -630,6 +665,8 @@ class LogViewerScreen(Screen[None]):
     @work(exclusive=True)
     async def action_refresh_log(self) -> None:
         await self._load_stages()
+        if not self._log_loaded:
+            return
         if self._active_stage is None:
             await self._fetch_full_chunk()
         else:

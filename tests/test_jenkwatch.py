@@ -139,21 +139,23 @@ async def test_tui_app_launches_cleanly(tmp_path: Path, monkeypatch) -> None:
 
 def test_parse_blue_ocean_nodes_with_parallel_branches() -> None:
     nodes = [
-        {"id": "10", "displayName": "Build", "type": "STAGE", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 2100},
-        {"id": "20", "displayName": "Test", "type": "STAGE", "state": "RUNNING", "result": None, "durationInMillis": 0},
-        {"id": "21", "displayName": "Unit", "type": "PARALLEL", "firstParent": "20", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 1200},
-        {"id": "22", "displayName": "Lint", "type": "PARALLEL", "firstParent": "20", "state": "FINISHED", "result": "FAILURE", "durationInMillis": 800},
+        {"id": "10", "displayName": "Config", "type": "STAGE", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 1400, "edges": [{"id": "20"}, {"id": "30"}]},
+        {"id": "20", "displayName": "Windows", "type": "PARALLEL", "firstParent": "10", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 10000},
+        {"id": "21", "displayName": "Windows Build", "type": "STAGE", "firstParent": "20", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 8000},
+        {"id": "22", "displayName": "Windows Package", "type": "PARALLEL", "firstParent": "20", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 2000},
+        {"id": "30", "displayName": "Debian12", "type": "PARALLEL", "firstParent": "10", "state": "RUNNING", "result": None, "durationInMillis": 5000},
+        {"id": "31", "displayName": "Debian12 Build", "type": "STAGE", "firstParent": "30", "state": "FINISHED", "result": "FAILURE", "durationInMillis": 3000},
     ]
     run_url = "https://ci.example.com/blue/rest/organizations/jenkins/pipelines/App/branches/main/runs/42"
     stages = parse_blue_ocean_nodes(nodes, run_url)
     assert len(stages) == 2
-    assert stages[0].name == "Build"
-    assert stages[0].status == BuildStatus.SUCCESS
-    assert stages[1].name == "Test"
-    assert stages[1].status == BuildStatus.BUILDING
-    assert [b.name for b in stages[1].children] == ["Unit", "Lint"]
-    assert stages[1].children[1].status == BuildStatus.FAILURE
-    assert stages[1].children[0].log_url.endswith("/nodes/21/log/")
+    assert stages[0].name == "Config"
+    assert stages[1].name == "Parallel"
+    assert [b.name for b in stages[1].children] == ["Windows", "Debian12"]
+    assert [c.name for c in stages[1].children[0].children] == ["Windows Build", "Windows Package"]
+    assert [c.name for c in stages[1].children[1].children] == ["Debian12 Build"]
+    assert stages[1].children[1].children[0].status == BuildStatus.FAILURE
+    assert stages[1].children[0].children[0].log_url.endswith("/nodes/21/log/")
 
 
 def test_parse_wfapi_stages_and_blue_ocean_candidates() -> None:
