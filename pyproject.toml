@@ -1,0 +1,49 @@
+[project]
+name = "jenkwatch"
+version = "0.1.0"
+description = "Cross-platform Vim-style TUI for monitoring and controlling self-hosted Jenkins builds"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+keywords = ["jenkins", "tui", "ci", "terminal", "vim", "textual"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Build Tools",
+]
+dependencies = [
+    "httpx>=0.27.0",
+    "textual>=1.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/xyz1001/jenkwatch"
+Repository = "https://github.com/xyz1001/jenkwatch"
+Issues = "https://github.com/xyz1001/jenkwatch/issues"
+
+[project.scripts]
+jenkwatch = "jenkwatch.app:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/jenkwatch"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
