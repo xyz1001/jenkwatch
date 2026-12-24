@@ -362,7 +362,77 @@ def parse_blue_ocean_nodes(nodes: list[dict[str, Any]], run_url: str) -> list[Pi
     for node_id in order:
         if node_id not in visited:
             _walk_chain(node_id, roots, stop_at_join=False)
+
+    _reparent_nested_parallels(roots, by_id, raw_by_id)
     return roots
+
+
+def _reparent_nested_parallels(
+    roots: list[PipelineStage],
+    by_id: dict[str, PipelineStage],
+    raw_by_id: dict[str, dict[str, Any]],
+) -> None:
+    """Move PARALLEL branches whose firstParent is inside a sibling branch into a nested Parallel group."""
+    # Map each stage_id -> (parent_list, index) for all non-parallel stages inside branches
+    owner_branch: dict[str, PipelineStage] = {}
+
+    def _index_branch_descendants(node: PipelineStage, enclosing_branch: PipelineStage | None) -> None:
+        if enclosing_branch is not None:
+            owner_branch[node.stage_id] = enclosing_branch
+        next_enclosing = node if node.is_parallel_branch else enclosing_branch
+        for child in node.children:
+            _index_branch_descendants(child, next_enclosing)
+
+    for r in roots:
+        _index_branch_descendants(r, None)
+
+    def _process_group(group: PipelineStage) -> None:
+        if not group.children:
+            return
+        kept: list[PipelineStage] = []
+        nested_groups: dict[str, PipelineStage] = {}
+
+        for child in group.children:
+            raw = raw_by_id.get(child.stage_id, {})
+            first_parent = str(raw.get("firstParent") or "")
+            target_branch = owner_branch.get(first_parent)
+            if child.is_parallel_branch and target_branch is not None and target_branch is not child:
+                if first_parent not in nested_groups:
+                    sub = PipelineStage(
+                        stage_id=f"__nested_parallel_{first_parent}",
+                        name="Parallel",
+                        status=BuildStatus.SUCCESS,
+                        duration_ms=0,
+                        is_parallel_branch=False,
+                        log_url="",
+                    )
+                    nested_groups[first_parent] = sub
+                    # Insert right after first_parent inside target_branch.children if possible
+                    insert_idx = len(target_branch.children)
+                    for idx, item in enumerate(target_branch.children):
+                        if item.stage_id == first_parent:
+                            insert_idx = idx + 1
+                            break
+                    target_branch.children.insert(insert_idx, sub)
+                nested_groups[first_parent].children.append(child)
+                _sync_group_status(nested_groups[first_parent])
+            else:
+                kept.append(child)
+
+        group.children = kept
+        for branch in group.children:
+            _sync_group_status(branch)
+        _sync_group_status(group)
+
+    def _walk_groups(nodes: list[PipelineStage]) -> None:
+        for node in list(nodes):
+            if node.stage_id.startswith("__nested_parallel_"):
+                continue
+            if node.name.lower() == "parallel" and not node.is_parallel_branch and node.children:
+                _process_group(node)
+            _walk_groups(node.children)
+
+    _walk_groups(roots)
 
 
 def _sync_group_status(group: PipelineStage) -> None:

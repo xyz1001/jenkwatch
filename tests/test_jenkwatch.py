@@ -168,6 +168,36 @@ def test_parse_blue_ocean_nodes_with_parallel_branches() -> None:
     assert windows.status == BuildStatus.FAILURE
 
 
+def test_parse_blue_ocean_nodes_flattened_parallel_reparenting() -> None:
+    """Blue Ocean sometimes attaches all PARALLEL nodes to the outer Parallel fork."""
+    nodes = [
+        {"id": "1", "displayName": "Config", "type": "STAGE", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 1400, "edges": [{"id": "2"}]},
+        {"id": "2", "displayName": "Parallel", "type": "STAGE", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 100, "edges": [{"id": "10"}, {"id": "20"}, {"id": "13"}, {"id": "16"}, {"id": "23"}, {"id": "26"}]},
+        {"id": "10", "displayName": "Debian12", "type": "PARALLEL", "firstParent": "2", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 100, "edges": [{"id": "11"}]},
+        {"id": "11", "displayName": "Debian12 Clean", "type": "STAGE", "firstParent": "10", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 200, "edges": [{"id": "12"}]},
+        {"id": "12", "displayName": "Debian12 Build", "type": "STAGE", "firstParent": "11", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 5000, "edges": []},
+        {"id": "13", "displayName": "Package and Archive", "type": "PARALLEL", "firstParent": "12", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 100, "edges": [{"id": "14"}]},
+        {"id": "14", "displayName": "Debian12 Package", "type": "STAGE", "firstParent": "13", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 1700, "edges": []},
+        {"id": "16", "displayName": "Sentry", "type": "PARALLEL", "firstParent": "12", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 100, "edges": []},
+        {"id": "20", "displayName": "Windows", "type": "PARALLEL", "firstParent": "2", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 100, "edges": [{"id": "21"}]},
+        {"id": "21", "displayName": "Windows Clean", "type": "STAGE", "firstParent": "20", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 100, "edges": [{"id": "22"}]},
+        {"id": "22", "displayName": "Windows Build", "type": "STAGE", "firstParent": "21", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 6000, "edges": []},
+        {"id": "23", "displayName": "Package and Archive", "type": "PARALLEL", "firstParent": "22", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 100, "edges": [{"id": "24"}]},
+        {"id": "24", "displayName": "Windows Package", "type": "STAGE", "firstParent": "23", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 2000, "edges": []},
+        {"id": "26", "displayName": "Sentry", "type": "PARALLEL", "firstParent": "22", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 100, "edges": []},
+    ]
+    run_url = "https://ci.example.com/blue/rest/organizations/jenkins/pipelines/App/branches/main/runs/42"
+    stages = parse_blue_ocean_nodes(nodes, run_url)
+    assert [s.name for s in stages] == ["Config", "Parallel"]
+    assert [b.name for b in stages[1].children] == ["Debian12", "Windows"]
+    debian = stages[1].children[0]
+    assert [c.name for c in debian.children] == ["Debian12 Clean", "Debian12 Build", "Parallel"]
+    assert [b.name for b in debian.children[2].children] == ["Package and Archive", "Sentry"]
+    windows = stages[1].children[1]
+    assert [c.name for c in windows.children] == ["Windows Clean", "Windows Build", "Parallel"]
+    assert [b.name for b in windows.children[2].children] == ["Package and Archive", "Sentry"]
+
+
 def test_parse_wfapi_stages_and_blue_ocean_candidates() -> None:
     data = {
         "stages": [
