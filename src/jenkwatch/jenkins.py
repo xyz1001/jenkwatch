@@ -6,10 +6,11 @@ import re
 import time
 from html import unescape
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
-from .models import BuildRecord, BuildStatus, JobNode
+from .models import BuildRecord, BuildStatus, JobNode, JobParameter, PipelineStage
 
 _BUILD_FIELDS = (
     "number,url,timestamp,building,result,description,estimatedDuration,"
@@ -178,6 +179,113 @@ def parse_build_json(
     )
 
 
+def _map_stage_status(raw_status: str | None, state: str | None = None) -> BuildStatus:
+    state_up = (state or "").upper()
+    if state_up == "RUNNING":
+        return BuildStatus.BUILDING
+    status_up = (raw_status or "").upper()
+    if status_up in ("IN_PROGRESS", "PAUSED_PENDING_INPUT"):
+        return BuildStatus.BUILDING
+    if status_up in ("SUCCESS", "SUCCEEDED"):
+        return BuildStatus.SUCCESS
+    if status_up in ("FAILED", "FAILURE"):
+        return BuildStatus.FAILURE
+    if status_up == "UNSTABLE":
+        return BuildStatus.UNSTABLE
+    if status_up == "ABORTED":
+        return BuildStatus.ABORTED
+    if state_up == "QUEUED":
+        return BuildStatus.BUILDING
+    return BuildStatus.UNKNOWN
+
+
+def _blue_ocean_run_candidates(build_url: str) -> list[str]:
+    """Derive Blue Ocean REST run URL candidates from a classic Jenkins build URL."""
+    parsed = urlparse(build_url.rstrip("/"))
+    if not parsed.scheme or not parsed.netloc:
+        return []
+    path = parsed.path.strip("/")
+    if "/job/" not in f"/{path}" and not path.startswith("job/"):
+        return []
+    parts = [p for p in path.split("/") if p]
+    if not parts or not parts[-1].isdigit():
+        return []
+    build_num = parts[-1]
+    # Extract segments after each 'job'
+    job_segments: list[str] = []
+    prefix_segments: list[str] = []
+    in_jobs = False
+    i = 0
+    while i < len(parts) - 1:
+        if parts[i] == "job":
+            in_jobs = True
+            if i + 1 < len(parts) - 1:
+                job_segments.append(parts[i + 1])
+                i += 2
+                continue
+        if not in_jobs:
+            prefix_segments.append(parts[i])
+        i += 1
+    if not job_segments:
+        return []
+    prefix = f"/{'/'.join(prefix_segments)}" if prefix_segments else ""
+    root = f"{parsed.scheme}://{parsed.netloc}{prefix}/blue/rest/organizations/jenkins"
+    candidates: list[str] = []
+    if len(job_segments) >= 2:
+        parent_path = "/pipelines/".join(job_segments[:-1])
+        branch = job_segments[-1]
+        candidates.append(f"{root}/pipelines/{parent_path}/branches/{branch}/runs/{build_num}")
+    full_path = "/pipelines/".join(job_segments)
+    candidates.append(f"{root}/pipelines/{full_path}/runs/{build_num}")
+    return candidates
+
+
+def parse_blue_ocean_nodes(nodes: list[dict[str, Any]], run_url: str) -> list[PipelineStage]:
+    """Parse Blue Ocean /nodes/ JSON into sequential stages with nested parallel branches."""
+    clean_run = run_url.rstrip("/")
+    stages: list[PipelineStage] = []
+    by_id: dict[str, PipelineStage] = {}
+
+    for node in nodes:
+        node_id = str(node.get("id") or "")
+        if not node_id:
+            continue
+        node_type = str(node.get("type") or "").upper()
+        first_parent = str(node.get("firstParent") or "")
+        stage = PipelineStage(
+            stage_id=node_id,
+            name=str(node.get("displayName") or node_id),
+            status=_map_stage_status(node.get("result"), node.get("state")),
+            duration_ms=int(node.get("durationInMillis") or 0),
+            is_parallel_branch=(node_type == "PARALLEL" and bool(first_parent)),
+            log_url=f"{clean_run}/nodes/{node_id}/log/",
+        )
+        by_id[node_id] = stage
+        if node_type == "PARALLEL" and first_parent and first_parent in by_id:
+            by_id[first_parent].children.append(stage)
+        else:
+            stages.append(stage)
+    return stages
+
+
+def parse_wfapi_stages(data: dict[str, Any], build_url: str) -> list[PipelineStage]:
+    """Parse standard Pipeline /wfapi/describe JSON into PipelineStage list."""
+    clean_url = build_url.rstrip("/")
+    stages: list[PipelineStage] = []
+    for item in data.get("stages") or []:
+        stage_id = str(item.get("id") or "")
+        stages.append(
+            PipelineStage(
+                stage_id=stage_id,
+                name=str(item.get("name") or stage_id),
+                status=_map_stage_status(item.get("status")),
+                duration_ms=int(item.get("durationMillis") or 0),
+                log_url=f"{clean_url}/execution/node/{stage_id}/wfapi/log" if stage_id else "",
+            )
+        )
+    return stages
+
+
 class JenkinsClient:
     """Async Jenkins REST API wrapper."""
 
@@ -268,15 +376,146 @@ class JenkinsClient:
             pass
         return {}
 
-    async def trigger_rebuild(self, target_url: str) -> None:
+    async def trigger_rebuild(
+        self, target_url: str, parameters: dict[str, str] | None = None
+    ) -> None:
         """Trigger a new build on a job or branch URL."""
         clean_url = target_url.rstrip("/")
         headers = await self._get_crumb_headers()
-        resp = await self._client.post(f"{clean_url}/build", headers=headers)
-        if resp.status_code == 400:
-            # Parameterized job: trigger with default parameter values
-            resp = await self._client.post(f"{clean_url}/buildWithParameters", headers=headers)
+        if parameters:
+            resp = await self._client.post(
+                f"{clean_url}/buildWithParameters",
+                data=parameters,
+                headers=headers,
+            )
+        else:
+            resp = await self._client.post(f"{clean_url}/build", headers=headers)
+            if resp.status_code == 400:
+                resp = await self._client.post(
+                    f"{clean_url}/buildWithParameters", headers=headers
+                )
         resp.raise_for_status()
+
+    async def stop_build(self, build_url: str) -> None:
+        """Stop/abort a running Jenkins build."""
+        clean_url = build_url.rstrip("/")
+        headers = await self._get_crumb_headers()
+        resp = await self._client.post(f"{clean_url}/stop", headers=headers)
+        resp.raise_for_status()
+
+    async def fetch_job_parameters(self, target_url: str) -> list[JobParameter]:
+        """Fetch parameter definitions for a job or branch."""
+        clean_url = target_url.rstrip("/")
+        tree = (
+            "property[parameterDefinitions[name,type,description,"
+            "defaultParameterValue[value],choices]],"
+            "actions[parameterDefinitions[name,type,description,"
+            "defaultParameterValue[value],choices]]"
+        )
+        resp = await self._client.get(f"{clean_url}/api/json?tree={tree}")
+        resp.raise_for_status()
+        data = resp.json()
+
+        raw_defs: list[dict[str, Any]] = []
+        for container_key in ("property", "actions"):
+            for item in data.get(container_key) or []:
+                defs = item.get("parameterDefinitions")
+                if defs:
+                    raw_defs.extend(defs)
+
+        seen: set[str] = set()
+        params: list[JobParameter] = []
+        for item in raw_defs:
+            name = str(item.get("name") or "").strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            default_obj = item.get("defaultParameterValue") or {}
+            raw_default = default_obj.get("value")
+            default_val = "" if raw_default is None else str(raw_default)
+            choices = [str(c) for c in (item.get("choices") or [])]
+            if not default_val and choices:
+                default_val = choices[0]
+            params.append(
+                JobParameter(
+                    name=name,
+                    param_type=str(item.get("type") or "StringParameterDefinition"),
+                    description=str(item.get("description") or "").strip(),
+                    default_value=default_val,
+                    choices=choices,
+                )
+            )
+        return params
+
+    async def fetch_pipeline_stages(self, build_url: str) -> list[PipelineStage]:
+        """Fetch pipeline stages (with parallel branches) via Blue Ocean or wfapi."""
+        clean_url = build_url.rstrip("/")
+        for run_url in _blue_ocean_run_candidates(clean_url):
+            try:
+                resp = await self._client.get(f"{run_url}/nodes/")
+                if resp.status_code == 200:
+                    nodes = resp.json()
+                    if isinstance(nodes, list) and nodes:
+                        return parse_blue_ocean_nodes(nodes, run_url)
+            except httpx.HTTPError:
+                continue
+
+        # Fallback to standard Pipeline wfapi
+        try:
+            resp = await self._client.get(f"{clean_url}/wfapi/describe")
+            if resp.status_code != 200:
+                return []
+            data = resp.json()
+            stages = parse_wfapi_stages(data, clean_url)
+            for stage in stages:
+                if stage.stage_id:
+                    await self._enrich_wfapi_parallel(clean_url, stage)
+            return stages
+        except httpx.HTTPError:
+            return []
+
+    async def _enrich_wfapi_parallel(self, build_url: str, stage: PipelineStage) -> None:
+        try:
+            resp = await self._client.get(
+                f"{build_url}/execution/node/{stage.stage_id}/wfapi/describe"
+            )
+            if resp.status_code != 200:
+                return
+            data = resp.json()
+            flow_nodes = data.get("stageFlowNodes") or []
+            for node in flow_nodes:
+                # Parallel branches appear as child nodes with parentNodes pointing to the parallel fork
+                node_id = str(node.get("id") or "")
+                name = str(node.get("name") or "")
+                if not node_id or not name or node_id == stage.stage_id:
+                    continue
+                if name.startswith("Branch: "):
+                    branch_label = name[len("Branch: ") :].strip()
+                    stage.children.append(
+                        PipelineStage(
+                            stage_id=node_id,
+                            name=branch_label,
+                            status=_map_stage_status(node.get("status")),
+                            duration_ms=int(node.get("durationMillis") or 0),
+                            is_parallel_branch=True,
+                            log_url=f"{build_url}/execution/node/{node_id}/wfapi/log",
+                        )
+                    )
+        except httpx.HTTPError:
+            pass
+
+    async def fetch_stage_log(self, stage: PipelineStage) -> str:
+        """Fetch log output for a single pipeline stage or parallel branch."""
+        if not stage.log_url:
+            return ""
+        resp = await self._client.get(stage.log_url)
+        resp.raise_for_status()
+        content_type = resp.headers.get("content-type", "")
+        if "json" in content_type or stage.log_url.endswith("/wfapi/log"):
+            data = resp.json()
+            raw_text = str(data.get("text") or "")
+            return _TAG_RE.sub("", unescape(raw_text))
+        return resp.text
 
     async def fetch_console_log(self, build_url: str, start: int = 0) -> tuple[str, int, bool]:
         """Fetch incremental console log text from Jenkins."""

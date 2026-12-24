@@ -65,3 +65,27 @@ class BuildRecord:
     def build_key(self) -> str:
         """Unique key per specific build run."""
         return f"{self.target_url.rstrip('/')}/{self.build_number}"
+
+
+@dataclass
+class JobParameter:
+    """Represents a Jenkins build parameter definition."""
+
+    name: str
+    param_type: str
+    description: str = ""
+    default_value: str = ""
+    choices: list[str] = field(default_factory=list)
+
+
+@dataclass
+class PipelineStage:
+    """Represents a Jenkins Pipeline stage or parallel branch."""
+
+    stage_id: str
+    name: str
+    status: BuildStatus
+    duration_ms: int = 0
+    is_parallel_branch: bool = False
+    log_url: str = ""
+    children: list[PipelineStage] = field(default_factory=list)

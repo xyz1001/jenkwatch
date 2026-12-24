@@ -17,7 +17,13 @@ from .config import AppConfig, MonitoredJob
 from .jenkins import JenkinsClient
 from .models import BuildRecord, BuildStatus
 from .notifier import send_notification
-from .screens import LinkPickerScreen, LogViewerScreen, ProjectPickerScreen, SettingsScreen
+from .screens import (
+    LinkPickerScreen,
+    LogViewerScreen,
+    ParameterBuildScreen,
+    ProjectPickerScreen,
+    SettingsScreen,
+)
 
 
 def format_progress_bar(pct: int) -> str:
@@ -59,6 +65,8 @@ class JenkWatchApp(App[None]):
         Binding("u", "open_desc_links", "说明链接"),
         Binding("c", "copy_description", "复制说明"),
         Binding("r", "rebuild", "触发构建"),
+        Binding("p", "rebuild_with_params", "带参构建"),
+        Binding("x", "stop_build", "中止构建"),
         Binding("R", "refresh_now", "刷新"),
         Binding("a", "pick_projects", "管理项目"),
         Binding("d", "remove_project", "移除项目"),
@@ -430,6 +438,60 @@ class JenkWatchApp(App[None]):
             await self._refresh_all()
         except Exception as exc:
             self.notify(f"触发构建失败: {exc}", severity="error")
+
+    @work(exclusive=True)
+    async def action_rebuild_with_params(self) -> None:
+        rec = self._selected_record()
+        if not rec or not self.client:
+            self.notify("请先选择一个项目", severity="warning")
+            return
+        try:
+            params = await self.client.fetch_job_parameters(rec.target_url)
+        except Exception as exc:
+            self.notify(f"获取参数定义失败: {exc}", severity="error")
+            return
+        if not params:
+            self.notify("该任务无参数定义，请按 r 直接触发构建")
+            return
+
+        def _on_submit(values: dict[str, str] | None) -> None:
+            if values is None:
+                return
+            self._trigger_with_params(rec, values)
+
+        self.push_screen(
+            ParameterBuildScreen(f"{rec.short_job_name} [{rec.branch_name}]", params),
+            _on_submit,
+        )
+
+    @work(exclusive=True)
+    async def _trigger_with_params(self, rec: BuildRecord, values: dict[str, str]) -> None:
+        if not self.client:
+            return
+        try:
+            await self.client.trigger_rebuild(rec.target_url, parameters=values)
+            self.notify(f"已带参触发构建: {rec.short_job_name} [{rec.branch_name}]")
+            await asyncio.sleep(1.5)
+            await self._refresh_all()
+        except Exception as exc:
+            self.notify(f"触发构建失败: {exc}", severity="error")
+
+    @work(exclusive=True)
+    async def action_stop_build(self) -> None:
+        rec = self._selected_record()
+        if not rec or not self.client:
+            self.notify("请先选择一个构建记录", severity="warning")
+            return
+        if rec.status != BuildStatus.BUILDING:
+            self.notify("当前构建未在运行中", severity="warning")
+            return
+        try:
+            await self.client.stop_build(rec.build_url)
+            self.notify(f"已发送中止请求: {rec.short_job_name} #{rec.build_number}")
+            await asyncio.sleep(1.5)
+            await self._refresh_all()
+        except Exception as exc:
+            self.notify(f"中止构建失败: {exc}", severity="error")
 
     @work(exclusive=True)
     async def action_refresh_now(self) -> None:

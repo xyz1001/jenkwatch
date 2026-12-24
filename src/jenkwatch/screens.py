@@ -9,7 +9,7 @@ from rich.text import Text
 from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, Horizontal, Vertical
+from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.widgets import (
     Button,
@@ -19,6 +19,7 @@ from textual.widgets import (
     Label,
     OptionList,
     RichLog,
+    Select,
     Static,
 )
 from textual.widgets.option_list import Option
@@ -26,7 +27,7 @@ from textual.widgets.option_list import Option
 from .clipboard import copy_text_to_clipboard
 from .config import AppConfig, MonitoredJob
 from .jenkins import JenkinsClient
-from .models import BuildRecord, JobNode
+from .models import BuildRecord, BuildStatus, JobNode, JobParameter, PipelineStage
 
 
 class SettingsScreen(ModalScreen[AppConfig | None]):
@@ -317,17 +318,23 @@ class ProjectPickerScreen(ModalScreen[list[MonitoredJob] | None]):
 
 
 class LogViewerScreen(Screen[None]):
-    """Full-screen Vim-style build console log viewer."""
+    """Blue Ocean-style Pipeline stage + parallel branch & console log viewer."""
 
     BINDINGS = [
         Binding("escape", "close", "返回"),
         Binding("q", "close", "返回"),
-        Binding("j", "scroll_down", "下滚", show=False),
-        Binding("k", "scroll_up", "上滚", show=False),
-        Binding("g", "scroll_home", "顶部"),
-        Binding("G", "scroll_end", "底部"),
+        Binding("tab", "toggle_pane", "切换面板"),
+        Binding("h", "focus_stages", "阶段列表", show=False),
+        Binding("l", "focus_log", "日志区", show=False),
+        Binding("j", "nav_down", "下移/下滚", show=False),
+        Binding("k", "nav_up", "上移/上滚", show=False),
+        Binding("g", "nav_top", "顶部"),
+        Binding("G", "nav_bottom", "底部"),
         Binding("ctrl+d", "page_down", "下翻半页"),
         Binding("ctrl+u", "page_up", "上翻半页"),
+        Binding("enter", "select_stage", "查看阶段日志", show=False),
+        Binding("space", "select_stage", "查看阶段日志", show=False),
+        Binding("L", "show_full_log", "完整日志"),
         Binding("f", "toggle_follow", "自动跟踪"),
         Binding("r", "refresh_log", "刷新"),
         Binding("slash", "focus_search", "搜索"),
@@ -346,7 +353,20 @@ class LogViewerScreen(Screen[None]):
     #log-search.visible {
         display: block;
     }
+    #log-body {
+        height: 1fr;
+    }
+    #stage-list {
+        width: 36;
+        height: 1fr;
+        border-right: solid $panel;
+        display: none;
+    }
+    #stage-list.visible {
+        display: block;
+    }
     #log-view {
+        width: 1fr;
         height: 1fr;
     }
     """
@@ -361,6 +381,8 @@ class LogViewerScreen(Screen[None]):
         self._lines: list[str] = []
         self._search_query = ""
         self._poll_task: asyncio.Task[None] | None = None
+        self._stage_entries: list[PipelineStage | None] = []
+        self._active_stage: PipelineStage | None = None
 
     def compose(self) -> ComposeResult:
         yield Static(
@@ -368,25 +390,82 @@ class LogViewerScreen(Screen[None]):
             id="log-meta",
         )
         yield Input(placeholder="搜索日志关键字 (Enter 确认, Esc 关闭搜索)...", id="log-search")
-        yield RichLog(id="log-view", highlight=True, markup=False, wrap=True, auto_scroll=True)
+        with Horizontal(id="log-body"):
+            yield OptionList(id="stage-list")
+            yield RichLog(id="log-view", highlight=True, markup=False, wrap=True, auto_scroll=True)
         yield Footer()
 
     def on_mount(self) -> None:
-        self.query_one("#log-view", RichLog).focus()
-        self._poll_task = asyncio.create_task(self._stream_loop())
+        self._poll_task = asyncio.create_task(self._init_and_stream())
 
     def on_unmount(self) -> None:
         if self._poll_task and not self._poll_task.done():
             self._poll_task.cancel()
 
-    async def _stream_loop(self) -> None:
+    async def _init_and_stream(self) -> None:
+        await self._load_stages()
+        stage_list = self.query_one("#stage-list", OptionList)
+        if self._stage_entries:
+            stage_list.focus()
+        else:
+            self.query_one("#log-view", RichLog).focus()
+
         while True:
-            await self._fetch_chunk()
-            if not self._has_more:
-                break
+            if self._active_stage is None:
+                await self._fetch_full_chunk()
+                if not self._has_more:
+                    break
+            else:
+                await self._fetch_stage_log(self._active_stage)
+                if self._record.status != BuildStatus.BUILDING:
+                    break
+                await self._load_stages()
             await asyncio.sleep(2.5)
 
-    async def _fetch_chunk(self) -> None:
+    async def _load_stages(self) -> None:
+        stages = await self._client.fetch_pipeline_stages(self._record.build_url)
+        stage_list = self.query_one("#stage-list", OptionList)
+        if not stages:
+            stage_list.remove_class("visible")
+            self._stage_entries = []
+            return
+
+        prev_idx = stage_list.highlighted or 0
+        stage_list.clear_options()
+        self._stage_entries = [None]
+        stage_list.add_option(Option(Text("▸ 完整控制台日志 (Full)", style="bold cyan"), id="__full__"))
+
+        for stage in stages:
+            self._stage_entries.append(stage)
+            stage_list.add_option(Option(self._format_stage_option(stage, prefix=""), id=stage.stage_id))
+            total_branches = len(stage.children)
+            for idx, branch in enumerate(stage.children):
+                connector = "└─ " if idx == total_branches - 1 else "├─ "
+                self._stage_entries.append(branch)
+                stage_list.add_option(
+                    Option(self._format_stage_option(branch, prefix=f"  {connector}"), id=branch.stage_id)
+                )
+
+        stage_list.add_class("visible")
+        if self._stage_entries:
+            stage_list.highlighted = min(prev_idx, len(self._stage_entries) - 1)
+
+    @staticmethod
+    def _format_stage_option(stage: PipelineStage, prefix: str) -> Text:
+        icons = {
+            BuildStatus.SUCCESS: ("✓ ", "bold green"),
+            BuildStatus.FAILURE: ("✗ ", "bold red"),
+            BuildStatus.BUILDING: ("● ", "bold yellow"),
+            BuildStatus.UNSTABLE: ("! ", "bold magenta"),
+            BuildStatus.ABORTED: ("⊘ ", "dim white"),
+            BuildStatus.UNKNOWN: ("○ ", "dim"),
+        }
+        icon, style = icons.get(stage.status, ("○ ", "dim"))
+        dur = f" ({stage.duration_ms / 1000:.1f}s)" if stage.duration_ms > 0 else ""
+        parallel_tag = " [并行]" if stage.children else ""
+        return Text.assemble(prefix, (icon, style), stage.name, (parallel_tag, "cyan"), (dur, "dim"))
+
+    async def _fetch_full_chunk(self) -> None:
         meta = self.query_one("#log-meta", Static)
         log_widget = self.query_one("#log-view", RichLog)
         try:
@@ -402,15 +481,29 @@ class LogViewerScreen(Screen[None]):
                 for line in new_lines:
                     if not q or q in line.lower():
                         log_widget.write(line)
-            follow_txt = "ON" if self._follow else "OFF"
-            live_txt = "构建中(实时)" if self._has_more else "已完成"
-            meta.update(
-                f"{self._record.short_job_name} [{self._record.branch_name}] #{self._record.build_number} | "
-                f"{live_txt} | 行数: {len(self._lines)} | 跟踪(f): {follow_txt}"
-            )
+            self._update_meta("完整日志", is_live=self._has_more)
         except Exception as exc:
             meta.update(f"日志加载失败: {exc}")
             self._has_more = False
+
+    async def _fetch_stage_log(self, stage: PipelineStage) -> None:
+        meta = self.query_one("#log-meta", Static)
+        try:
+            text = await self._client.fetch_stage_log(stage)
+            self._lines = text.splitlines()
+            self._rerender_filtered()
+            self._update_meta(f"Stage: {stage.name}", is_live=(stage.status == BuildStatus.BUILDING))
+        except Exception as exc:
+            meta.update(f"Stage 日志加载失败: {exc}")
+
+    def _update_meta(self, scope: str, is_live: bool) -> None:
+        meta = self.query_one("#log-meta", Static)
+        follow_txt = "ON" if self._follow else "OFF"
+        live_txt = "构建中(实时)" if is_live else "已完成"
+        meta.update(
+            f"{self._record.short_job_name} [{self._record.branch_name}] #{self._record.build_number} | "
+            f"{scope} | {live_txt} | 行数: {len(self._lines)} | 跟踪(f): {follow_txt}"
+        )
 
     def _rerender_filtered(self) -> None:
         log_widget = self.query_one("#log-view", RichLog)
@@ -432,6 +525,25 @@ class LogViewerScreen(Screen[None]):
             return
         self.app.pop_screen()
 
+    def action_toggle_pane(self) -> None:
+        stage_list = self.query_one("#stage-list", OptionList)
+        log_view = self.query_one("#log-view", RichLog)
+        if not stage_list.has_class("visible"):
+            log_view.focus()
+            return
+        if stage_list.has_focus:
+            log_view.focus()
+        else:
+            stage_list.focus()
+
+    def action_focus_stages(self) -> None:
+        stage_list = self.query_one("#stage-list", OptionList)
+        if stage_list.has_class("visible"):
+            stage_list.focus()
+
+    def action_focus_log(self) -> None:
+        self.query_one("#log-view", RichLog).focus()
+
     def action_focus_search(self) -> None:
         search = self.query_one("#log-search", Input)
         search.add_class("visible")
@@ -443,23 +555,70 @@ class LogViewerScreen(Screen[None]):
         self._rerender_filtered()
         self.query_one("#log-view", RichLog).focus()
 
-    def action_scroll_down(self) -> None:
-        self.query_one("#log-view", RichLog).scroll_down(animate=False)
+    def action_nav_down(self) -> None:
+        stage_list = self.query_one("#stage-list", OptionList)
+        if stage_list.has_focus:
+            stage_list.action_cursor_down()
+        else:
+            self.query_one("#log-view", RichLog).scroll_down(animate=False)
 
-    def action_scroll_up(self) -> None:
-        self.query_one("#log-view", RichLog).scroll_up(animate=False)
+    def action_nav_up(self) -> None:
+        stage_list = self.query_one("#stage-list", OptionList)
+        if stage_list.has_focus:
+            stage_list.action_cursor_up()
+        else:
+            self.query_one("#log-view", RichLog).scroll_up(animate=False)
 
-    def action_scroll_home(self) -> None:
-        self.query_one("#log-view", RichLog).scroll_home(animate=False)
+    def action_nav_top(self) -> None:
+        stage_list = self.query_one("#stage-list", OptionList)
+        if stage_list.has_focus and self._stage_entries:
+            stage_list.highlighted = 0
+        else:
+            self.query_one("#log-view", RichLog).scroll_home(animate=False)
 
-    def action_scroll_end(self) -> None:
-        self.query_one("#log-view", RichLog).scroll_end(animate=False)
+    def action_nav_bottom(self) -> None:
+        stage_list = self.query_one("#stage-list", OptionList)
+        if stage_list.has_focus and self._stage_entries:
+            stage_list.highlighted = len(self._stage_entries) - 1
+        else:
+            self.query_one("#log-view", RichLog).scroll_end(animate=False)
 
     def action_page_down(self) -> None:
         self.query_one("#log-view", RichLog).scroll_page_down(animate=False)
 
     def action_page_up(self) -> None:
         self.query_one("#log-view", RichLog).scroll_page_up(animate=False)
+
+    @work(exclusive=True)
+    async def action_select_stage(self) -> None:
+        stage_list = self.query_one("#stage-list", OptionList)
+        if not stage_list.has_focus or stage_list.highlighted is None:
+            return
+        idx = stage_list.highlighted
+        if idx < 0 or idx >= len(self._stage_entries):
+            return
+        selected = self._stage_entries[idx]
+        self._active_stage = selected
+        self._lines = []
+        self._offset = 0
+        self._has_more = True
+        self.query_one("#log-view", RichLog).clear()
+        if selected is None:
+            await self._fetch_full_chunk()
+        else:
+            await self._fetch_stage_log(selected)
+
+    @work(exclusive=True)
+    async def action_show_full_log(self) -> None:
+        self._active_stage = None
+        self._lines = []
+        self._offset = 0
+        self._has_more = True
+        self.query_one("#log-view", RichLog).clear()
+        stage_list = self.query_one("#stage-list", OptionList)
+        if self._stage_entries:
+            stage_list.highlighted = 0
+        await self._fetch_full_chunk()
 
     def action_toggle_follow(self) -> None:
         self._follow = not self._follow
@@ -470,7 +629,107 @@ class LogViewerScreen(Screen[None]):
 
     @work(exclusive=True)
     async def action_refresh_log(self) -> None:
-        await self._fetch_chunk()
+        await self._load_stages()
+        if self._active_stage is None:
+            await self._fetch_full_chunk()
+        else:
+            await self._fetch_stage_log(self._active_stage)
+
+
+class ParameterBuildScreen(ModalScreen[dict[str, str] | None]):
+    """Modal dialog for filling Jenkins build parameters."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "取消"),
+    ]
+
+    DEFAULT_CSS = """
+    ParameterBuildScreen {
+        align: center middle;
+    }
+    #param-box {
+        width: 76;
+        height: auto;
+        max-height: 85%;
+        border: thick $accent;
+        background: $surface;
+        padding: 1 2;
+    }
+    #param-title {
+        text-style: bold;
+        color: $accent;
+        margin-bottom: 1;
+    }
+    #param-scroll {
+        height: auto;
+        max-height: 14;
+    }
+    .param-label {
+        margin-top: 1;
+        text-style: bold;
+    }
+    .param-desc {
+        color: $text-muted;
+    }
+    #param-actions {
+        margin-top: 1;
+        height: auto;
+        align: right middle;
+    }
+    #param-actions Button {
+        margin-left: 1;
+    }
+    """
+
+    def __init__(self, job_title: str, parameters: list[JobParameter]) -> None:
+        super().__init__()
+        self._job_title = job_title
+        self._parameters = parameters
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="param-box"):
+            yield Label(f"带参数触发构建: {self._job_title}", id="param-title")
+            with VerticalScroll(id="param-scroll"):
+                for idx, param in enumerate(self._parameters):
+                    yield Label(param.name, classes="param-label")
+                    if param.description:
+                        yield Label(param.description, classes="param-desc")
+                    widget_id = f"param-val-{idx}"
+                    if "Boolean" in param.param_type:
+                        checked = param.default_value.lower() == "true"
+                        yield Checkbox(param.name, value=checked, id=widget_id)
+                    elif param.choices:
+                        options = [(c, c) for c in param.choices]
+                        default = param.default_value if param.default_value in param.choices else param.choices[0]
+                        yield Select(options, value=default, id=widget_id)
+                    else:
+                        is_pwd = "Password" in param.param_type
+                        yield Input(value=param.default_value, password=is_pwd, id=widget_id)
+            with Horizontal(id="param-actions"):
+                yield Button("取消 (Esc)", id="param-cancel")
+                yield Button("触发构建", variant="primary", id="param-submit")
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#param-cancel")
+    def _on_cancel(self) -> None:
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#param-submit")
+    def _on_submit(self) -> None:
+        values: dict[str, str] = {}
+        for idx, param in enumerate(self._parameters):
+            widget_id = f"#param-val-{idx}"
+            if "Boolean" in param.param_type:
+                val = "true" if self.query_one(widget_id, Checkbox).value else "false"
+            elif param.choices:
+                sel = self.query_one(widget_id, Select).value
+                val = "" if sel is Select.BLANK else str(sel)
+            else:
+                val = self.query_one(widget_id, Input).value
+            values[param.name] = val
+        self.dismiss(values)
 
 
 class LinkPickerScreen(ModalScreen[None]):

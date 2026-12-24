@@ -7,8 +7,17 @@ from pathlib import Path
 
 from jenkwatch.app import JenkWatchApp, format_progress_bar
 from jenkwatch.config import AppConfig, MonitoredJob
-from jenkwatch.jenkins import normalize_git_url, parse_build_json, parse_description, parse_description_links
-from jenkwatch.models import BuildStatus
+from jenkwatch.jenkins import (
+    _blue_ocean_run_candidates,
+    normalize_git_url,
+    parse_blue_ocean_nodes,
+    parse_build_json,
+    parse_description,
+    parse_description_links,
+    parse_wfapi_stages,
+)
+from jenkwatch.models import BuildStatus, JobParameter
+from jenkwatch.screens import ParameterBuildScreen
 
 
 def test_parse_description_with_html_link() -> None:
@@ -126,3 +135,64 @@ async def test_tui_app_launches_cleanly(tmp_path: Path, monkeypatch) -> None:
         app.theme = "nord"
         await pilot.pause()
         assert AppConfig.load().theme == "nord"
+
+
+def test_parse_blue_ocean_nodes_with_parallel_branches() -> None:
+    nodes = [
+        {"id": "10", "displayName": "Build", "type": "STAGE", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 2100},
+        {"id": "20", "displayName": "Test", "type": "STAGE", "state": "RUNNING", "result": None, "durationInMillis": 0},
+        {"id": "21", "displayName": "Unit", "type": "PARALLEL", "firstParent": "20", "state": "FINISHED", "result": "SUCCESS", "durationInMillis": 1200},
+        {"id": "22", "displayName": "Lint", "type": "PARALLEL", "firstParent": "20", "state": "FINISHED", "result": "FAILURE", "durationInMillis": 800},
+    ]
+    run_url = "https://ci.example.com/blue/rest/organizations/jenkins/pipelines/App/branches/main/runs/42"
+    stages = parse_blue_ocean_nodes(nodes, run_url)
+    assert len(stages) == 2
+    assert stages[0].name == "Build"
+    assert stages[0].status == BuildStatus.SUCCESS
+    assert stages[1].name == "Test"
+    assert stages[1].status == BuildStatus.BUILDING
+    assert [b.name for b in stages[1].children] == ["Unit", "Lint"]
+    assert stages[1].children[1].status == BuildStatus.FAILURE
+    assert stages[1].children[0].log_url.endswith("/nodes/21/log/")
+
+
+def test_parse_wfapi_stages_and_blue_ocean_candidates() -> None:
+    data = {
+        "stages": [
+            {"id": "6", "name": "Checkout", "status": "SUCCESS", "durationMillis": 500},
+            {"id": "12", "name": "Package", "status": "IN_PROGRESS", "durationMillis": 3200},
+        ]
+    }
+    stages = parse_wfapi_stages(data, "https://ci.example.com/job/Folder/job/App/job/main/15/")
+    assert len(stages) == 2
+    assert stages[0].log_url == "https://ci.example.com/job/Folder/job/App/job/main/15/execution/node/6/wfapi/log"
+    assert stages[1].status == BuildStatus.BUILDING
+
+    candidates = _blue_ocean_run_candidates("https://ci.example.com/job/Folder/job/App/job/main/15/")
+    assert candidates[0] == "https://ci.example.com/blue/rest/organizations/jenkins/pipelines/Folder/pipelines/App/branches/main/runs/15"
+
+
+async def test_parameter_build_screen_submit(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    app = JenkWatchApp()
+    params = [
+        JobParameter(name="ENV", param_type="ChoiceParameterDefinition", default_value="staging", choices=["staging", "prod"]),
+        JobParameter(name="DRY_RUN", param_type="BooleanParameterDefinition", default_value="true"),
+        JobParameter(name="TAG", param_type="StringParameterDefinition", default_value="v1.0.0"),
+    ]
+    submitted: dict[str, str] | None = None
+
+    def _capture(val: dict[str, str] | None) -> None:
+        nonlocal submitted
+        submitted = val
+
+    async with app.run_test(size=(100, 36)) as pilot:
+        await pilot.pause()
+        await pilot.press("escape")
+        await pilot.pause()
+        app.push_screen(ParameterBuildScreen("App [main]", params), _capture)
+        await pilot.pause()
+        await pilot.click("#param-submit")
+        await pilot.pause()
+        assert submitted == {"ENV": "staging", "DRY_RUN": "true", "TAG": "v1.0.0"}
