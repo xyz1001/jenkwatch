@@ -211,7 +211,7 @@ class JenkWatchApp(App[None]):
                 BuildStatus.UNSTABLE: "构建不稳定",
                 BuildStatus.ABORTED: "构建已中止",
             }.get(rec.status, rec.status.value)
-            title = f"{rec.job_name} #{rec.build_number} {status_text}"
+            title = f"{rec.short_job_name} #{rec.build_number} {status_text}"
             body = f"分支: {rec.branch_name}"
             if rec.commit_message:
                 body += f" | {rec.commit_message[:50]}"
@@ -240,13 +240,12 @@ class JenkWatchApp(App[None]):
 
         self._visible_keys = [r.key for r in items]
         for rec in items:
-            short_job = rec.job_name.rsplit("/", 1)[-1]
             commit_col = f"{rec.commit_id} {rec.commit_message}".strip()
             if len(commit_col) > 36:
                 commit_col = commit_col[:33] + "..."
             desc_col = rec.description[:39] + "..." if len(rec.description) > 42 else rec.description
             table.add_row(
-                short_job,
+                rec.short_job_name,
                 rec.branch_name,
                 f"#{rec.build_number}",
                 format_status(rec.status),
@@ -418,7 +417,7 @@ class JenkWatchApp(App[None]):
             return
         try:
             await self.client.trigger_rebuild(rec.target_url)
-            self.notify(f"已触发构建: {rec.job_name} [{rec.branch_name}]")
+            self.notify(f"已触发构建: {rec.short_job_name} [{rec.branch_name}]")
             await asyncio.sleep(1.5)
             await self._refresh_all()
         except Exception as exc:
@@ -441,7 +440,7 @@ class JenkWatchApp(App[None]):
             k: v for k, v in self._records.items() if v.job_url.rstrip("/") != target
         }
         self._render_table()
-        self.notify(f"已移除监控项目: {rec.job_name}")
+        self.notify(f"已移除监控项目: {rec.short_job_name}")
 
     def action_pick_projects(self) -> None:
         if not self.client or not self.config.is_configured:

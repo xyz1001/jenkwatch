@@ -52,6 +52,11 @@ class BuildRecord:
     git_url: str = ""
 
     @property
+    def short_job_name(self) -> str:
+        """Return only the leaf job name without folder prefixes."""
+        return self.job_name.rsplit("/", 1)[-1]
+
+    @property
     def key(self) -> str:
         """Unique key per monitored job+branch."""
         return self.target_url.rstrip("/")

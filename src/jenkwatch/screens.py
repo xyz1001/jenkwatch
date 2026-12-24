@@ -365,7 +365,7 @@ class LogViewerScreen(Screen[None]):
     def compose(self) -> ComposeResult:
         yield Header()
         yield Static(
-            f"{self._record.job_name} [{self._record.branch_name}] #{self._record.build_number} | 加载中...",
+            f"{self._record.short_job_name} [{self._record.branch_name}] #{self._record.build_number} | 加载中...",
             id="log-meta",
         )
         yield Input(placeholder="搜索日志关键字 (Enter 确认, Esc 关闭搜索)...", id="log-search")
@@ -406,7 +406,7 @@ class LogViewerScreen(Screen[None]):
             follow_txt = "ON" if self._follow else "OFF"
             live_txt = "构建中(实时)" if self._has_more else "已完成"
             meta.update(
-                f"{self._record.job_name} [{self._record.branch_name}] #{self._record.build_number} | "
+                f"{self._record.short_job_name} [{self._record.branch_name}] #{self._record.build_number} | "
                 f"{live_txt} | 行数: {len(self._lines)} | 跟踪(f): {follow_txt}"
             )
         except Exception as exc:
