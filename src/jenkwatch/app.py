@@ -47,8 +47,6 @@ def format_timestamp(ts_ms: int) -> str:
 class JenkWatchApp(App[None]):
     """Cross-platform Vim-style Jenkins TUI."""
 
-    TITLE = "jenkwatch"
-
     BINDINGS = [
         Binding("j", "cursor_down", "下移", show=False),
         Binding("k", "cursor_up", "上移", show=False),
