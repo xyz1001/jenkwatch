@@ -101,6 +101,10 @@ class SettingsScreen(ModalScreen[AppConfig | None]):
     def action_cancel(self) -> None:
         self.dismiss(None)
 
+    @on(Input.Submitted)
+    def _on_input_submitted(self) -> None:
+        self._on_save()
+
     @on(Button.Pressed, "#btn-cancel")
     def _on_cancel(self) -> None:
         self.dismiss(None)
@@ -299,6 +303,10 @@ class ProjectPickerScreen(ModalScreen[list[MonitoredJob] | None]):
         self.query_one("#picker-status", Static).update(
             f"共 {len(self._flat_items)} 个项目，已勾选 {len(self._selected)} 个"
         )
+
+    @on(OptionList.OptionSelected, "#picker-list")
+    def _on_option_selected(self) -> None:
+        self.action_confirm()
 
     def action_confirm(self) -> None:
         if self.query_one("#picker-filter", Input).has_focus:
@@ -787,8 +795,18 @@ class ParameterBuildScreen(ModalScreen[dict[str, str] | None]):
                 yield Button("取消 (Esc)", id="param-cancel")
                 yield Button("触发构建", variant="primary", id="param-submit")
 
+    def on_mount(self) -> None:
+        if self._parameters:
+            self.query_one("#param-val-0").focus()
+        else:
+            self.query_one("#param-submit", Button).focus()
+
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+    @on(Input.Submitted)
+    def _on_input_submitted(self) -> None:
+        self._on_submit()
 
     @on(Button.Pressed, "#param-cancel")
     def _on_cancel(self) -> None:
@@ -891,6 +909,10 @@ class LinkPickerScreen(ModalScreen[None]):
 
     def action_cursor_up(self) -> None:
         self.query_one("#link-list", OptionList).action_cursor_up()
+
+    @on(OptionList.OptionSelected, "#link-list")
+    def _on_option_selected(self) -> None:
+        self.action_open_selected()
 
     def action_open_selected(self) -> None:
         url = self._current_url()

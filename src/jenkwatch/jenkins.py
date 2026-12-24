@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from html import unescape
@@ -554,11 +555,33 @@ class JenkinsClient:
     async def close(self) -> None:
         await self._client.aclose()
 
+    async def _get_with_retry(
+        self,
+        url: str,
+        *,
+        retries: int = 2,
+        backoff_sec: float = 0.5,
+    ) -> httpx.Response:
+        """Issue a GET request, retrying transient transport errors and 502/503/504."""
+        for attempt in range(retries + 1):
+            try:
+                resp = await self._client.get(url)
+                if resp.status_code in (502, 503, 504) and attempt < retries:
+                    await asyncio.sleep(backoff_sec * (attempt + 1))
+                    continue
+                return resp
+            except httpx.TransportError:
+                if attempt < retries:
+                    await asyncio.sleep(backoff_sec * (attempt + 1))
+                    continue
+                raise
+        raise RuntimeError("Unreachable")
+
     async def fetch_job_tree(self, depth: int = 5) -> list[JobNode]:
         """Fetch nested folders/jobs starting from base_url."""
         tree_expr = _build_tree_query(depth)
         url = f"{self.base_url}/api/json?tree={tree_expr}"
-        resp = await self._client.get(url)
+        resp = await self._get_with_retry(url)
         resp.raise_for_status()
         payload = resp.json()
         return [self._parse_job_node(item) for item in payload.get("jobs") or []]
@@ -580,7 +603,7 @@ class JenkinsClient:
             f"jobs[url,displayName,buildable,builds[{_BUILD_FIELDS}]{{,1}}],"
             f"builds[{_BUILD_FIELDS}]{{,1}}"
         )
-        resp = await self._client.get(f"{clean_url}/api/json?tree={tree}")
+        resp = await self._get_with_retry(f"{clean_url}/api/json?tree={tree}")
         resp.raise_for_status()
         data = resp.json()
 
@@ -657,7 +680,7 @@ class JenkinsClient:
             "actions[parameterDefinitions[name,type,description,"
             "defaultParameterValue[value],choices]]"
         )
-        resp = await self._client.get(f"{clean_url}/api/json?tree={tree}")
+        resp = await self._get_with_retry(f"{clean_url}/api/json?tree={tree}")
         resp.raise_for_status()
         data = resp.json()
 

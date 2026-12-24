@@ -172,23 +172,26 @@ class JenkWatchApp(App[None]):
 
     async def _poll_loop(self) -> None:
         while True:
-            await self._refresh_all()
-            has_building = any(r.status == BuildStatus.BUILDING for r in self._records.values())
-            delay = 3 if has_building else self.config.poll_interval_sec
+            ok = await self._refresh_all()
+            if not ok:
+                delay = min(3, self.config.poll_interval_sec)
+            else:
+                has_building = any(r.status == BuildStatus.BUILDING for r in self._records.values())
+                delay = 3 if has_building else self.config.poll_interval_sec
             await asyncio.sleep(delay)
 
-    async def _refresh_all(self) -> None:
+    async def _refresh_all(self) -> bool:
         status_bar = self.query_one("#status-bar", Static)
         if not self.client or not self.config.is_configured:
             status_bar.update("未配置 Jenkins，按 s 打开设置")
             status_bar.add_class("visible")
-            return
+            return True
         if not self.config.monitored_jobs:
             status_bar.update("尚未添加监控项目，按 a 从 Jenkins 目录勾选项目")
             status_bar.add_class("visible")
             self._records.clear()
             self._render_table()
-            return
+            return True
 
         tasks = [
             self.client.fetch_job_builds(job.url, job.name)
@@ -198,9 +201,13 @@ class JenkWatchApp(App[None]):
 
         new_records: dict[str, BuildRecord] = {}
         errors = 0
-        for res in results:
+        for job, res in zip(self.config.monitored_jobs, results):
             if isinstance(res, Exception):
                 errors += 1
+                job_url_key = job.url.rstrip("/")
+                for rec_key, rec in self._records.items():
+                    if rec.job_url.rstrip("/") == job_url_key:
+                        new_records[rec_key] = rec
                 continue
             for rec in res:
                 new_records[rec.key] = rec
@@ -211,10 +218,11 @@ class JenkWatchApp(App[None]):
         self._render_table()
 
         if errors:
-            status_bar.update(f"同步完成: {errors} 个项目拉取失败")
+            status_bar.update(f"同步完成: {errors} 个项目拉取失败，将自动重试")
             status_bar.add_class("visible")
-        else:
-            status_bar.remove_class("visible")
+            return False
+        status_bar.remove_class("visible")
+        return True
 
     async def _check_notify(self, rec: BuildRecord) -> None:
         prev = self._last_build_states.get(rec.build_key)

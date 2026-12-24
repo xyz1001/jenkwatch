@@ -17,7 +17,13 @@ from jenkwatch.jenkins import (
     parse_wfapi_stages,
 )
 from jenkwatch.models import BuildRecord, BuildStatus, JobParameter
-from jenkwatch.screens import ParameterBuildScreen, export_build_log_to_temp
+from jenkwatch.screens import (
+    LinkPickerScreen,
+    ParameterBuildScreen,
+    ProjectPickerScreen,
+    SettingsScreen,
+    export_build_log_to_temp,
+)
 
 
 def test_parse_description_with_html_link() -> None:
@@ -274,3 +280,199 @@ def test_export_build_log_to_temp(tmp_path: Path, monkeypatch) -> None:
     assert out.exists()
     assert out.name == "App_feat_test_99.log"
     assert out.read_text(encoding="utf-8") == "error line 1\nerror line 2"
+
+
+async def test_link_picker_enter_opens_selected_link(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    opened: list[str] = []
+    monkeypatch.setattr("jenkwatch.screens.webbrowser.open", lambda url: opened.append(url) or True)
+
+    app = JenkWatchApp()
+    links = [
+        ("Win安装包", "https://dl.example.com/win.exe"),
+        ("Mac安装包", "https://dl.example.com/mac.dmg"),
+    ]
+    async with app.run_test(size=(100, 36)) as pilot:
+        await pilot.pause()
+        await pilot.press("escape")
+        await pilot.pause()
+        app.push_screen(LinkPickerScreen(links))
+        await pilot.pause()
+        assert app.screen_stack[-1].__class__.__name__ == "LinkPickerScreen"
+        await pilot.press("j")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert opened == ["https://dl.example.com/mac.dmg"]
+        assert app.screen_stack[-1].__class__.__name__ != "LinkPickerScreen"
+
+
+async def test_project_picker_enter_confirms_selection(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+
+    class _FakeClient:
+        async def fetch_job_tree(self):
+            from jenkwatch.models import JobNode
+
+            return [
+                JobNode(name="AppA", display_name="AppA", url="https://ci.example.com/job/AppA/"),
+                JobNode(name="AppB", display_name="AppB", url="https://ci.example.com/job/AppB/"),
+            ]
+
+    app = JenkWatchApp()
+    picked: list[MonitoredJob] | None = None
+
+    def _capture(val: list[MonitoredJob] | None) -> None:
+        nonlocal picked
+        picked = val
+
+    async with app.run_test(size=(100, 36)) as pilot:
+        await pilot.pause()
+        await pilot.press("escape")
+        await pilot.pause()
+        app.push_screen(ProjectPickerScreen(_FakeClient(), []), _capture)
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        await pilot.press("space")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert picked is not None
+        assert [j.name for j in picked] == ["AppA"]
+
+
+async def test_settings_and_parameter_enter_submits(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+
+    app = JenkWatchApp()
+    saved_cfg: AppConfig | None = None
+
+    def _capture_cfg(val: AppConfig | None) -> None:
+        nonlocal saved_cfg
+        saved_cfg = val
+
+    submitted_params: dict[str, str] | None = None
+
+    def _capture_params(val: dict[str, str] | None) -> None:
+        nonlocal submitted_params
+        submitted_params = val
+
+    async with app.run_test(size=(100, 36)) as pilot:
+        await pilot.pause()
+        await pilot.press("escape")
+        await pilot.pause()
+
+        app.push_screen(SettingsScreen(AppConfig(jenkins_url="https://ci.example.com")), _capture_cfg)
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert saved_cfg is not None
+        assert saved_cfg.jenkins_url == "https://ci.example.com"
+
+        params = [JobParameter(name="TAG", param_type="StringParameterDefinition", default_value="v2.0.0")]
+        app.push_screen(ParameterBuildScreen("App [main]", params), _capture_params)
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert submitted_params == {"TAG": "v2.0.0"}
+
+
+async def test_jenkins_client_retries_transient_errors(monkeypatch) -> None:
+    import httpx
+    from jenkwatch.jenkins import JenkinsClient
+
+    calls = 0
+
+    async def _fake_get(url: str):
+        nonlocal calls
+        calls += 1
+        req = httpx.Request("GET", url)
+        if calls == 1:
+            raise httpx.ConnectError("transient", request=req)
+        if calls == 2:
+            return httpx.Response(503, request=req)
+        return httpx.Response(
+            200,
+            request=req,
+            json={"url": "https://ci.example.com/job/App/", "displayName": "App", "builds": []},
+        )
+
+    client = JenkinsClient("https://ci.example.com")
+    monkeypatch.setattr(client._client, "get", _fake_get)
+    try:
+        records = await client.fetch_job_builds("https://ci.example.com/job/App/", "App")
+        assert records == []
+        assert calls == 3
+    finally:
+        await client.close()
+
+
+async def test_refresh_preserves_records_and_poll_retries_quickly_on_error(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+
+    cfg = AppConfig(
+        jenkins_url="https://ci.example.com",
+        poll_interval_sec=30,
+        monitored_jobs=[MonitoredJob(name="AppA", url="https://ci.example.com/job/AppA/")],
+    )
+    cfg.save()
+
+    app = JenkWatchApp()
+    attempts = 0
+    sleep_delays: list[float] = []
+
+    class _FakeClient:
+        async def close(self) -> None:
+            pass
+
+        async def fetch_job_builds(self, job_url: str, job_name: str = ""):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return [
+                    BuildRecord(
+                        job_name="AppA",
+                        job_url=job_url,
+                        branch_name="main",
+                        target_url=job_url,
+                        build_number=1,
+                        build_url=f"{job_url}1/",
+                        status=BuildStatus.SUCCESS,
+                        timestamp_ms=1000,
+                        estimated_duration_ms=1000,
+                        progress_pct=100,
+                    )
+                ]
+            if attempts == 2:
+                raise RuntimeError("temporary network failure")
+            return []
+
+    import asyncio
+
+    orig_sleep = asyncio.sleep
+
+    async def _fake_sleep(delay: float) -> None:
+        if delay == 0:
+            await orig_sleep(0)
+            return
+        sleep_delays.append(delay)
+        if len(sleep_delays) >= 2:
+            raise asyncio.CancelledError()
+
+    async with app.run_test(size=(100, 36)) as pilot:
+        await pilot.pause()
+        if app._poll_task and not app._poll_task.done():
+            app._poll_task.cancel()
+        app.client = _FakeClient()  # type: ignore[assignment]
+        monkeypatch.setattr("jenkwatch.app.asyncio.sleep", _fake_sleep)
+        try:
+            await app._poll_loop()
+        except asyncio.CancelledError:
+            pass
+
+        # Attempt 1 succeeded (30s sleep), attempt 2 failed (short 3s retry sleep) & preserved record
+        assert sleep_delays == [30, 3]
+        assert len(app._records) == 1
