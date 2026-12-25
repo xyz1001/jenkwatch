@@ -10,6 +10,7 @@ from rich.text import Text
 from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.css.query import NoMatches
 from textual.widgets import DataTable, Footer, Input, Static
 
 from .clipboard import copy_text_to_clipboard
@@ -181,7 +182,10 @@ class JenkWatchApp(App[None]):
             await asyncio.sleep(delay)
 
     async def _refresh_all(self) -> bool:
-        status_bar = self.query_one("#status-bar", Static)
+        try:
+            status_bar = self.query_one("#status-bar", Static)
+        except NoMatches:
+            return True
         if not self.client or not self.config.is_configured:
             status_bar.update("未配置 Jenkins，按 s 打开设置")
             status_bar.add_class("visible")
@@ -244,7 +248,10 @@ class JenkWatchApp(App[None]):
             await send_notification(title, body)
 
     def _render_table(self) -> None:
-        table = self.query_one("#builds-table", DataTable)
+        try:
+            table = self.query_one("#builds-table", DataTable)
+        except NoMatches:
+            return
         prev_row = table.cursor_row
         table.clear()
 
@@ -288,8 +295,11 @@ class JenkWatchApp(App[None]):
         self._update_detail_bar()
 
     def _update_detail_bar(self) -> None:
-        commit_bar = self.query_one("#commit-bar", Static)
-        detail_bar = self.query_one("#detail-bar", Static)
+        try:
+            commit_bar = self.query_one("#commit-bar", Static)
+            detail_bar = self.query_one("#detail-bar", Static)
+        except NoMatches:
+            return
         rec = self._selected_record()
         if not rec:
             commit_bar.update("提交: -")
@@ -324,7 +334,10 @@ class JenkWatchApp(App[None]):
         self._update_detail_bar()
 
     def _selected_record(self) -> BuildRecord | None:
-        table = self.query_one("#builds-table", DataTable)
+        try:
+            table = self.query_one("#builds-table", DataTable)
+        except NoMatches:
+            return None
         row = table.cursor_row
         if row < 0 or row >= len(self._visible_keys):
             return None

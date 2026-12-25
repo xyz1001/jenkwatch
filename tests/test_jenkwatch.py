@@ -466,12 +466,17 @@ async def test_refresh_preserves_records_and_poll_retries_quickly_on_error(tmp_p
         await pilot.pause()
         if app._poll_task and not app._poll_task.done():
             app._poll_task.cancel()
+            try:
+                await app._poll_task
+            except asyncio.CancelledError:
+                pass
         app.client = _FakeClient()  # type: ignore[assignment]
         monkeypatch.setattr("jenkwatch.app.asyncio.sleep", _fake_sleep)
         try:
             await app._poll_loop()
         except asyncio.CancelledError:
             pass
+        await pilot.pause()
 
         # Attempt 1 succeeded (30s sleep), attempt 2 failed (short 3s retry sleep) & preserved record
         assert sleep_delays == [30, 3]
